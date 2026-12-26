@@ -141,6 +141,7 @@ pub const ERROR_CODES: &[&str] = &[
     "E_TIME",
     "E_TIMEOUT",
     "E_TYPE",
+    "E_UNAUTHORIZED",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,8 +207,8 @@ pub struct AgentDocs {
 const COMMANDS: &[AgentCommand] = &[
     AgentCommand {
         name: "server",
-        summary: "Serve TCP requests; receipt retention is opt-in, requires trusted UTC, and permits pruned keys to execute again.",
-        usage: "unionid server --db <path> [--receipt-retention-seconds <retry-safe-window> --receipt-retention-interval-seconds 60 --receipt-retention-max-receipts 1000]",
+        summary: "Serve TCP and/or versioned HTTP v1 requests; receipt retention is opt-in, requires trusted UTC, and permits pruned keys to execute again.",
+        usage: "unionid server --db <path> [--addr 127.0.0.1:7878] [--http-addr 127.0.0.1:7879 [--no-tcp] [--http-request-timeout-ms 10000] [--http-auth-token-env <ENV>]] [--receipt-retention-seconds <retry-safe-window> --receipt-retention-interval-seconds 60 --receipt-retention-max-receipts 1000]",
         json: false,
     },
     AgentCommand {

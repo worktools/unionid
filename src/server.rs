@@ -38,6 +38,28 @@ const CONNECTION_POLL: Duration = Duration::from_millis(100);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const EXECUTION_TIMEOUT: Duration = Duration::from_secs(25);
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT_MS: u64 = 10_000;
+pub const MAX_HTTP_REQUEST_TIMEOUT_MS: u64 = 25_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpServerOptions {
+    pub addr: String,
+    pub no_tcp: bool,
+    pub request_timeout_ms: u64,
+    pub auth_token_env: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub addr: String,
+    pub db_path: Option<PathBuf>,
+    pub wal_path: Option<PathBuf>,
+    pub snapshot_path: Option<PathBuf>,
+    pub snapshot_every: usize,
+    pub read_only: bool,
+    pub retention: Option<ReceiptRetentionSchedule>,
+    pub http: Option<HttpServerOptions>,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerStats {
@@ -78,6 +100,7 @@ pub struct ConcurrentEngine {
 
 struct ConcurrentEngineInner {
     retention_running: AtomicBool,
+    read_only: AtomicBool,
     engine: Mutex<Engine>,
     read_slots: Mutex<usize>,
     read_ready: Condvar,
@@ -205,6 +228,7 @@ impl ConcurrentEngine {
         engine: Engine,
         observer: Option<(ObserverConfig, Arc<dyn RequestObserver>)>,
     ) -> Result<Self, Error> {
+        let read_only = engine.is_read_only();
         let receipts = engine.idempotency_status().ok();
         let observer = observer
             .map(|(config, observer)| ObserverRegistry::new(config, observer))
@@ -212,6 +236,7 @@ impl ConcurrentEngine {
         Ok(Self {
             inner: Arc::new(ConcurrentEngineInner {
                 retention_running: AtomicBool::new(false),
+                read_only: AtomicBool::new(read_only),
                 engine: Mutex::new(engine),
                 read_slots: Mutex::new(0),
                 read_ready: Condvar::new(),
@@ -517,6 +542,11 @@ impl ConcurrentEngine {
         self.inner.metrics.snapshot(self.stats())
     }
 
+    /// Return whether this execution boundary rejects mutating scripts.
+    pub fn is_read_only(&self) -> bool {
+        self.inner.read_only.load(Ordering::Acquire)
+    }
+
     pub fn execute(&self, source: &str) -> QueryResponse {
         self.execute_until(source, Instant::now() + EXECUTION_TIMEOUT, None)
     }
@@ -631,7 +661,7 @@ impl ConcurrentEngine {
         result
     }
 
-    fn execute_protocol_request_until_shutdown(
+    pub(crate) fn execute_protocol_request_until_shutdown(
         &self,
         request: ProtocolRequest,
         deadline: Instant,
@@ -773,6 +803,9 @@ impl ConcurrentEngine {
         }
         let _active = ActiveWrite(&self.inner.active_writes);
         let result = execute(&mut engine);
+        self.inner
+            .read_only
+            .store(engine.is_read_only(), Ordering::Release);
         if engine.idempotency_receipt_count() != self.inner.metrics.receipt_count() {
             let receipts = engine.idempotency_status().ok();
             self.inner.metrics.update_receipts(receipts.as_ref());
@@ -1521,6 +1554,153 @@ pub fn run_server_with_receipt_retention(
     read_only: bool,
     retention: Option<ReceiptRetentionSchedule>,
 ) -> Result<(), String> {
+    run_server_with_options(ServerOptions {
+        addr: addr.to_owned(),
+        db_path,
+        wal_path,
+        snapshot_path,
+        snapshot_every,
+        read_only,
+        retention,
+        http: None,
+    })
+}
+
+#[cfg(feature = "http")]
+struct ValidatedHttpOptions {
+    addrs: Vec<std::net::SocketAddr>,
+    no_tcp: bool,
+    config: crate::asynchronous::http::Config,
+    bearer_auth: Option<crate::asynchronous::http::BearerAuth>,
+}
+
+#[cfg(feature = "http")]
+fn validate_http_options(options: &HttpServerOptions) -> Result<ValidatedHttpOptions, String> {
+    use std::net::ToSocketAddrs;
+
+    if !(1..=MAX_HTTP_REQUEST_TIMEOUT_MS).contains(&options.request_timeout_ms) {
+        return Err(format!(
+            "E_CONFIG: --http-request-timeout-ms must be between 1 and {MAX_HTTP_REQUEST_TIMEOUT_MS}"
+        ));
+    }
+    let bearer_auth = match &options.auth_token_env {
+        Some(env_name) => {
+            if env_name.trim().is_empty() {
+                return Err(
+                    "E_CONFIG: --http-auth-token-env must name a non-empty environment variable"
+                        .into(),
+                );
+            }
+            let token = match std::env::var(env_name) {
+                Ok(value) if !value.is_empty() => value,
+                Ok(_) => {
+                    return Err(format!(
+                        "E_CONFIG: HTTP auth token environment variable '{env_name}' is empty"
+                    ));
+                }
+                Err(std::env::VarError::NotPresent) => {
+                    return Err(format!(
+                        "E_CONFIG: HTTP auth token environment variable '{env_name}' is not set"
+                    ));
+                }
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!(
+                        "E_CONFIG: HTTP auth token environment variable '{env_name}' must be valid UTF-8"
+                    ));
+                }
+            };
+            Some(
+                crate::asynchronous::http::BearerAuth::new(&token)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
+        None => None,
+    };
+    let addrs: Vec<std::net::SocketAddr> = options
+        .addr
+        .to_socket_addrs()
+        .map_err(|error| format!("E_CONFIG: invalid --http-addr '{}': {error}", options.addr))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "E_CONFIG: --http-addr '{}' did not resolve to any socket address",
+            options.addr
+        ));
+    }
+    if bearer_auth.is_none() && addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+        return Err("E_CONFIG: non-loopback --http-addr requires --http-auth-token-env".into());
+    }
+    Ok(ValidatedHttpOptions {
+        addrs,
+        no_tcp: options.no_tcp,
+        config: crate::asynchronous::http::Config {
+            request_timeout: Duration::from_millis(options.request_timeout_ms),
+        },
+        bearer_auth,
+    })
+}
+
+#[cfg(feature = "http")]
+fn serve_http_until(
+    std_listener: TcpListener,
+    engine: ConcurrentEngine,
+    config: crate::asynchronous::http::Config,
+    bearer_auth: Option<crate::asynchronous::http::BearerAuth>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), String> {
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("set HTTP listener nonblocking: {error}"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("start HTTP runtime: {error}"))?;
+    let app = crate::asynchronous::http::router_with_options(
+        engine,
+        config,
+        bearer_auth,
+        Some(Arc::clone(&shutdown)),
+    );
+    let drain_timeout = config.request_timeout + Duration::from_secs(1);
+    let result = runtime.block_on(async move {
+        use std::future::IntoFuture;
+
+        let listener = tokio::net::TcpListener::from_std(std_listener)
+            .map_err(|error| format!("adopt HTTP listener: {error}"))?;
+        let shutdown_signal = Arc::clone(&shutdown);
+        let serve_future = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !shutdown_signal.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .into_future();
+        tokio::pin!(serve_future);
+        tokio::select! {
+            result = &mut serve_future => result.map_err(|error| format!("serve HTTP: {error}")),
+            () = async {
+                while !shutdown.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                tokio::time::sleep(drain_timeout).await;
+            } => Ok(()),
+        }
+    });
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
+pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
+    let ServerOptions {
+        addr,
+        db_path,
+        wal_path,
+        snapshot_path,
+        snapshot_every,
+        read_only,
+        retention,
+        http,
+    } = options;
     if let Some(schedule) = retention {
         schedule.validate().map_err(|error| error.to_string())?;
         if read_only || wal_path.is_some() || snapshot_path.is_some() || snapshot_every > 0 {
@@ -1533,18 +1713,54 @@ pub fn run_server_with_receipt_retention(
     if read_only && db_path.is_none() {
         return Err("E_CONFIG: --read-only requires --db".into());
     }
+    #[cfg(not(feature = "http"))]
+    if http.is_some() {
+        return Err("E_CONFIG: --http-addr requires building unionid with --features http".into());
+    }
+    #[cfg(feature = "http")]
+    let validated_http = http.as_ref().map(validate_http_options).transpose()?;
+    #[cfg(feature = "http")]
+    let no_tcp = validated_http.as_ref().is_some_and(|http| http.no_tcp);
+    #[cfg(not(feature = "http"))]
+    let no_tcp = false;
+
     let engine = match db_path {
         Some(path) if read_only => Engine::open_redb_read_only(path),
         Some(path) => Engine::open_redb(path),
         None => Engine::open(wal_path, snapshot_path, snapshot_every),
     }
     .map_err(|e| e.to_string())?;
-    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
-    println!(
-        "unionid server listening on {}",
-        listener.local_addr().map_err(|e| e.to_string())?
-    );
+
+    let tcp_listener = if no_tcp {
+        None
+    } else {
+        Some(TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?)
+    };
+    #[cfg(feature = "http")]
+    let bound_http = match validated_http {
+        Some(validated) => {
+            let listener = TcpListener::bind(validated.addrs.as_slice())
+                .map_err(|e| format!("bind HTTP {}: {e}", http.as_ref().unwrap().addr))?;
+            Some((listener, validated.config, validated.bearer_auth))
+        }
+        None => None,
+    };
+
+    if let Some(listener) = &tcp_listener {
+        println!(
+            "unionid server listening on {}",
+            listener.local_addr().map_err(|e| e.to_string())?
+        );
+    }
+    #[cfg(feature = "http")]
+    if let Some((listener, _, _)) = &bound_http {
+        println!(
+            "unionid HTTP server listening on http://{}",
+            listener.local_addr().map_err(|e| e.to_string())?
+        );
+    }
     std::io::stdout().flush().map_err(|e| e.to_string())?;
+
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&shutdown);
     ctrlc::set_handler(move || signal.store(true, Ordering::Release))
@@ -1557,12 +1773,72 @@ pub fn run_server_with_receipt_retention(
             schedule.policy.max_receipts
         );
     }
-    let stats = serve_until_concurrent_with_retention(
-        listener,
-        ConcurrentEngine::new(engine),
-        shutdown,
-        retention,
-    )?;
+
+    let concurrent = ConcurrentEngine::new(engine);
+    let worker = retention
+        .map(|schedule| concurrent.start_receipt_retention(schedule, Arc::clone(&shutdown)))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+
+    #[cfg(feature = "http")]
+    let http_thread = bound_http.map(|(http_listener, config, bearer_auth)| {
+        let http_engine = concurrent.clone();
+        let http_shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            let result = serve_http_until(
+                http_listener,
+                http_engine,
+                config,
+                bearer_auth,
+                Arc::clone(&http_shutdown),
+            );
+            if result.is_err() {
+                http_shutdown.store(true, Ordering::Release);
+            }
+            result
+        })
+    });
+
+    let tcp_result = match tcp_listener {
+        Some(listener) => {
+            serve_until_concurrent(listener, concurrent.clone(), Arc::clone(&shutdown))
+        }
+        None => Ok(ServerStats {
+            accepted_connections: 0,
+            rejected_connections: 0,
+            requests: 0,
+            failed_requests: 0,
+            concurrency: ConcurrencyStats::default(),
+        }),
+    };
+
+    #[cfg(feature = "http")]
+    let http_result = match http_thread {
+        Some(handle) => {
+            if tcp_result.is_err() {
+                shutdown.store(true, Ordering::Release);
+            }
+            match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err("HTTP server thread panicked".into()),
+            }
+        }
+        None => Ok(()),
+    };
+    #[cfg(not(feature = "http"))]
+    let http_result: Result<(), String> = Ok(());
+
+    shutdown.store(true, Ordering::Release);
+    let worker_result = match worker {
+        Some(worker) => worker.stop().map_err(|error| error.to_string()),
+        None => Ok(()),
+    };
+
+    let mut stats = tcp_result?;
+    http_result?;
+    worker_result?;
+    stats.concurrency = concurrent.stats();
+    drop(concurrent);
     eprintln!(
         "unionid server stopped: accepted={}, rejected={}, requests={}, failed={}, peak_reads={}, active_reads={}, queued_reads={}, active_writes={}, queued_writes={}",
         stats.accepted_connections,

@@ -263,6 +263,22 @@ enum Command {
     Server {
         #[arg(long, default_value = "127.0.0.1:7878")]
         addr: String,
+        /// Disable the TCP listener; requires --http-addr.
+        #[arg(long, requires = "http_addr")]
+        no_tcp: bool,
+        /// Serve versioned HTTP v1 endpoints (/v1/health, /v1/query, /v1/stream, /v1/stream/cancel).
+        #[arg(long, value_name = "ADDR")]
+        http_addr: Option<String>,
+        /// Per-request HTTP execution deadline in milliseconds (1..=25000).
+        #[arg(
+            long,
+            default_value_t = server::DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+            value_name = "MILLISECONDS"
+        )]
+        http_request_timeout_ms: u64,
+        /// Environment variable containing the HTTP Bearer token (required for non-loopback --http-addr).
+        #[arg(long, requires = "http_addr", value_name = "ENV_VAR")]
+        http_auth_token_env: Option<String>,
         /// Store data in a durable redb database.
         #[arg(long, conflicts_with_all = ["wal_path", "snapshot_path", "snapshot_every"])]
         db: Option<PathBuf>,
@@ -1204,6 +1220,10 @@ fn run(args: Args) -> Result<(), String> {
         Command::Project { .. } => unreachable!("project commands are handled before run"),
         Command::Server {
             addr,
+            no_tcp,
+            http_addr,
+            http_request_timeout_ms,
+            http_auth_token_env,
             db,
             wal_path,
             snapshot_path,
@@ -1212,21 +1232,37 @@ fn run(args: Args) -> Result<(), String> {
             receipt_retention_seconds,
             receipt_retention_interval_seconds,
             receipt_retention_max_receipts,
-        } => server::run_server_with_receipt_retention(
-            &addr,
-            db,
-            wal_path,
-            snapshot_path,
-            snapshot_every,
-            read_only,
-            receipt_retention_seconds.map(|min_age_seconds| server::ReceiptRetentionSchedule {
-                policy: unionid::ReceiptRetentionPolicy {
-                    min_age_seconds,
-                    max_receipts: receipt_retention_max_receipts.unwrap_or(1000),
-                },
-                interval_seconds: receipt_retention_interval_seconds.unwrap_or(60),
-            }),
-        ),
+        } => {
+            if !(1..=server::MAX_HTTP_REQUEST_TIMEOUT_MS).contains(&http_request_timeout_ms) {
+                return Err(format!(
+                    "E_CONFIG: --http-request-timeout-ms must be between 1 and {}",
+                    server::MAX_HTTP_REQUEST_TIMEOUT_MS
+                ));
+            }
+            server::run_server_with_options(server::ServerOptions {
+                addr,
+                db_path: db,
+                wal_path,
+                snapshot_path,
+                snapshot_every,
+                read_only,
+                retention: receipt_retention_seconds.map(|min_age_seconds| {
+                    server::ReceiptRetentionSchedule {
+                        policy: unionid::ReceiptRetentionPolicy {
+                            min_age_seconds,
+                            max_receipts: receipt_retention_max_receipts.unwrap_or(1000),
+                        },
+                        interval_seconds: receipt_retention_interval_seconds.unwrap_or(60),
+                    }
+                }),
+                http: http_addr.map(|addr| server::HttpServerOptions {
+                    addr,
+                    no_tcp,
+                    request_timeout_ms: http_request_timeout_ms,
+                    auth_token_env: http_auth_token_env,
+                }),
+            })
+        }
         Command::Run {
             db,
             query,

@@ -5,6 +5,8 @@
 //! thread-pool or a `Mutex<Engine>`. Deadline and error semantics are the
 //! synchronous execution semantics.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::db::SchemaInfo;
@@ -28,6 +30,15 @@ pub async fn execute_protocol_request(
     request: Request,
     deadline: Duration,
 ) -> Response {
+    execute_protocol_request_with_shutdown(engine, request, deadline, None).await
+}
+
+pub(crate) async fn execute_protocol_request_with_shutdown(
+    engine: ConcurrentEngine,
+    request: Request,
+    deadline: Duration,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> Response {
     let request_id = request.request_id.clone();
     let schema = request.schema.clone().unwrap_or(SchemaInfo {
         revision: 0,
@@ -36,7 +47,11 @@ pub async fn execute_protocol_request(
     let deadline = Instant::now()
         .checked_add(deadline)
         .unwrap_or_else(Instant::now);
-    match run(move || engine.execute_protocol_request_until(request, deadline)).await {
+    match run(move || {
+        engine.execute_protocol_request_until_shutdown(request, deadline, shutdown.as_deref())
+    })
+    .await
+    {
         Ok(response) => response,
         Err(error) => Response::failure(request_id, error, schema),
     }

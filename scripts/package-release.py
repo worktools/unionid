@@ -105,7 +105,7 @@ def main():
     target = args.target or host
     if not args.skip_build:
         subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--target", target],
+            ["cargo", "build", "--release", "--locked", "--features", "http", "--target", target],
             cwd=ROOT,
             check=True,
         )
