@@ -244,3 +244,137 @@ async fn http_guard_failure_rolls_back_and_success_replays_summaries() {
         serde_json::to_value(first.rows).unwrap()
     );
 }
+
+#[tokio::test]
+async fn official_http_health_endpoint_reports_read_only_boundary_without_business_data() {
+    let writable = http::router(ConcurrentEngine::new(Engine::memory()), Config::default());
+    let response = writable
+        .oneshot(
+            HttpRequest::get(http::HEALTH_PATH)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "version": 1,
+            "ok": true,
+            "read_only": false,
+        })
+    );
+
+    let read_only = http::router(
+        ConcurrentEngine::new(Engine::memory().with_read_only(true)),
+        Config::default(),
+    );
+    let response = read_only
+        .oneshot(
+            HttpRequest::get(http::HEALTH_PATH)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "version": 1,
+            "ok": true,
+            "read_only": true,
+        })
+    );
+}
+
+#[tokio::test]
+async fn bearer_auth_middleware_guards_every_route_and_redacts_secrets() {
+    assert!(http::BearerAuth::new("").is_err());
+    assert!(http::BearerAuth::new("contains space").is_err());
+    assert!(http::BearerAuth::new("contains\nnewline").is_err());
+
+    let secret = "super-secret-wasi-token-918273";
+    let auth = http::BearerAuth::new(secret).unwrap();
+    let debug = format!("{auth:?}");
+    assert!(debug.contains("[redacted]"));
+    assert!(!debug.contains(secret));
+
+    let app = http::router_with_bearer_auth(
+        ConcurrentEngine::new(Engine::memory()),
+        Config::default(),
+        auth,
+    );
+
+    // Missing header -> 401
+    let missing = app
+        .clone()
+        .oneshot(
+            HttpRequest::get(http::HEALTH_PATH)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(missing.headers().get("www-authenticate").unwrap(), "Bearer");
+    let missing_bytes = to_bytes(missing.into_body(), 4096).await.unwrap();
+    let missing_json: serde_json::Value = serde_json::from_slice(&missing_bytes).unwrap();
+    assert_eq!(missing_json["ok"], false);
+    assert_eq!(missing_json["error"]["code"], "E_UNAUTHORIZED");
+
+    // Wrong token -> 401 and never echoes candidate or secret
+    let wrong_candidate = "wrong-token-probe-value";
+    let wrong = app
+        .clone()
+        .oneshot(
+            HttpRequest::post(http::QUERY_PATH)
+                .header("authorization", format!("Bearer {wrong_candidate}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&ProtocolRequest::query("probe", ".tables")).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    let wrong_text =
+        String::from_utf8(to_bytes(wrong.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+    assert!(!wrong_text.contains(secret));
+    assert!(!wrong_text.contains(wrong_candidate));
+
+    // Duplicate Authorization headers -> 401
+    let duplicate = app
+        .clone()
+        .oneshot(
+            HttpRequest::get(http::HEALTH_PATH)
+                .header("authorization", format!("Bearer {secret}"))
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid Bearer token (including case-insensitive scheme) -> 200
+    for header_value in [format!("Bearer {secret}"), format!("bearer {secret}")] {
+        let ok = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(http::HEALTH_PATH)
+                    .header("authorization", header_value)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+}

@@ -20,6 +20,7 @@ fn agent_manifest_is_machine_readable_and_covers_the_error_contract() {
     assert!(codes.iter().any(|code| code == "E_CONSTRAINT"));
     assert!(codes.iter().any(|code| code == "E_PAGE_ORDER"));
     assert!(codes.iter().any(|code| code == "E_TABLE"));
+    assert!(codes.iter().any(|code| code == "E_UNAUTHORIZED"));
 
     let kinds = value["error_contract"]["constraint_kinds"]
         .as_array()
@@ -35,6 +36,12 @@ fn agent_manifest_is_machine_readable_and_covers_the_error_contract() {
 
     let commands = value["commands"].as_array().unwrap();
     assert!(commands.iter().any(|command| command["name"] == "run"));
+    assert!(commands.iter().any(|command| {
+        command["name"] == "server"
+            && command["usage"]
+                .as_str()
+                .is_some_and(|usage| usage.contains("--http-addr"))
+    }));
     assert!(
         commands
             .iter()

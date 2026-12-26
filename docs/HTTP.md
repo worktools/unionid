@@ -18,11 +18,25 @@ let app = http::router(
 
 `router` 可直接交给 `axum::serve`，也可与应用路由合并。它在 Tokio blocking pool 上调用同一个 `ConcurrentEngine`，并提供以下 versioned endpoint：
 
+- `GET /v1/health`（返回 `{"version":1,"ok":true,"read_only":<bool>}`，不含任何业务数据）
 - `POST /v1/query`
 - `POST /v1/stream`
 - `POST /v1/stream/cancel`
 
-最小可运行服务见 `cargo run --features http --example http_service -- app.redb`。`examples/todolist.rs` 继续展示包含应用管理路由、migration、restart 与 backup/restore 的完整旅程。
+以 `--features http` 构建的 `unionid` CLI 也可直接在 `unionid server` 上启用同一套 HTTP v1 路由（可与默认 TCP 同时共享同一个 `ConcurrentEngine`，或加 `--no-tcp` 仅开放 HTTP，适合本机服务或 WASI outbound HTTP 调用）：
+
+```bash
+unionid server --db app.redb --http-addr 127.0.0.1:7879 --no-tcp
+UNIONID_HTTP_TOKEN="$(openssl rand -hex 32)" \
+  unionid server --db app.redb \
+  --http-addr 127.0.0.1:7879 \
+  --http-request-timeout-ms 10000 \
+  --http-auth-token-env UNIONID_HTTP_TOKEN
+```
+
+`--http-request-timeout-ms` 默认 `10000`，允许范围 `1..=25000`。指定 `--http-auth-token-env` 时，进程在打开数据库前读取该环境变量并以常量时间校验所有 HTTP 路由上的 `Authorization: Bearer <token>`（缺失或错误均返回 `401 Unauthorized` 与 `E_UNAUTHORIZED`，不回显或记录 token）；绑定非 loopback 地址时必须提供 `--http-auth-token-env`。`SIGINT`/`SIGTERM` 会优雅排空 HTTP 与 TCP 连接并释放 `redb` 独占文件锁。
+
+最小嵌入式示例见 `cargo run --features http --example http_service -- app.redb`。`examples/todolist.rs` 继续展示包含应用管理路由、migration、restart 与 backup/restore 的完整旅程。
 
 核心查询 endpoint 是：
 

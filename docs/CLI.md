@@ -9,6 +9,7 @@ unionid cli --memory
 unionid cli --db app.redb
 unionid cli --db app.redb --read-only
 unionid cli --addr 127.0.0.1:7878
+unionid server --db app.redb --http-addr 127.0.0.1:7879
 ```
 
 ## Agent 与工具接入 / Agent and tool integration
