@@ -542,3 +542,312 @@ async fn cli_http_auth_token_env_enforces_bearer_token_and_fails_closed() {
     server.shutdown();
     check_database(&auth_db);
 }
+
+#[tokio::test]
+async fn cli_multi_db_dir_mode_routes_tokens_evicts_idle_and_fails_closed() {
+    let dir = TempDir::new();
+    let db_dir = dir.0.join("dbs");
+    let bad_tokens_file = dir.0.join("bad-tokens.txt");
+    std::fs::write(&bad_tokens_file, "../escape=tok_escape\n").unwrap();
+
+    // 1. Fail-closed startup checks
+    for (args, envs, label) in [
+        (
+            vec![
+                "--db-dir",
+                db_dir.to_str().unwrap(),
+                "--http-addr",
+                "127.0.0.1:0",
+                "--tokens-file",
+                bad_tokens_file.to_str().unwrap(),
+            ],
+            vec![],
+            "--db-dir without --no-tcp",
+        ),
+        (
+            vec![
+                "--db-dir",
+                db_dir.to_str().unwrap(),
+                "--no-tcp",
+                "--http-addr",
+                "127.0.0.1:0",
+            ],
+            vec![],
+            "--db-dir without tokens",
+        ),
+        (
+            vec![
+                "--db-dir",
+                db_dir.to_str().unwrap(),
+                "--no-tcp",
+                "--http-addr",
+                "127.0.0.1:0",
+                "--tokens-file",
+                bad_tokens_file.to_str().unwrap(),
+            ],
+            vec![],
+            "path traversal in --tokens-file",
+        ),
+        (
+            vec![
+                "--db-dir",
+                db_dir.to_str().unwrap(),
+                "--no-tcp",
+                "--http-addr",
+                "127.0.0.1:0",
+                "--tokens-env",
+                "UNIONID_TEST_MISSING_MULTI_TOKENS",
+            ],
+            vec![],
+            "missing --tokens-env",
+        ),
+        (
+            vec![
+                "--db-dir",
+                db_dir.to_str().unwrap(),
+                "--no-tcp",
+                "--http-addr",
+                "127.0.0.1:0",
+                "--tokens-env",
+                "UNIONID_TEST_MULTI_TOKENS",
+                "--redb-cache-mb",
+                "0",
+            ],
+            vec![("UNIONID_TEST_MULTI_TOKENS", "pumila=tok_p1")],
+            "zero --redb-cache-mb",
+        ),
+        (
+            vec![
+                "--db-dir",
+                db_dir.to_str().unwrap(),
+                "--no-tcp",
+                "--http-addr",
+                "127.0.0.1:0",
+                "--tokens-env",
+                "UNIONID_TEST_MULTI_TOKENS",
+                "--worker-threads",
+                "0",
+            ],
+            vec![("UNIONID_TEST_MULTI_TOKENS", "pumila=tok_p1")],
+            "zero --worker-threads",
+        ),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_unionid"));
+        cmd.arg("server").args(&args);
+        cmd.env_remove("UNIONID_TEST_MISSING_MULTI_TOKENS");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success(), "unexpectedly accepted {label}");
+        assert_eq!(output.status.code(), Some(2), "expected exit 2 for {label}");
+    }
+
+    // 2. Live multi-DB hub with --tokens-file, --idle-close-secs 1, --redb-cache-mb 4, --worker-threads 2
+    let tokens_file = dir.0.join("tokens.txt");
+    let tok_pumila = "tok_pumila_hub_111111";
+    let tok_timegrass = "tok_timegrass_hub_222222";
+    std::fs::write(
+        &tokens_file,
+        format!("# hub tokens\npumila={tok_pumila}\ntimegrass={tok_timegrass}\n"),
+    )
+    .unwrap();
+
+    let mut server = RunningServer::start(
+        &[
+            "--db-dir",
+            db_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_file.to_str().unwrap(),
+            "--no-tcp",
+            "--http-addr",
+            "127.0.0.1:0",
+            "--idle-close-secs",
+            "1",
+            "--redb-cache-mb",
+            "4",
+            "--worker-threads",
+            "2",
+        ],
+        &[],
+        false,
+    );
+
+    // Unauthenticated /health -> 401
+    let (status, _) = raw_http_request(&server.http_addr, "GET", "/health", &[], &[]).await;
+    assert_eq!(status, 401);
+
+    // Authenticated /health -> 200 without opening any DB
+    let (status, health_body) = raw_http_request(
+        &server.http_addr,
+        "GET",
+        "/health",
+        &[("Authorization", &format!("Bearer {tok_pumila}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let health: serde_json::Value = serde_json::from_str(&health_body).unwrap();
+    assert_eq!(
+        health,
+        serde_json::json!({
+            "version": 1,
+            "ok": true,
+            "db": "pumila",
+            "read_only": false,
+            "open_dbs": 0,
+            "idle_dbs": 2,
+        })
+    );
+
+    // Write isolated data into pumila and timegrass
+    let ddl = "type Task =\n  id int\n  title text\ntable tasks Task\n  key id";
+    for (tok, title) in [(tok_pumila, "pumila-row"), (tok_timegrass, "timegrass-row")] {
+        let (status, body) = post_query(
+            &server.http_addr,
+            Some(tok),
+            &ProtocolRequest::query(
+                "init",
+                format!("{ddl}\ninsert tasks {{id = 1, title = \"{title}\"}}"),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let resp: ProtocolResponse = serde_json::from_str(&body).unwrap();
+        assert!(resp.ok, "{}", resp.message);
+    }
+
+    // Verify isolation
+    let (status, p_body) = post_query(
+        &server.http_addr,
+        Some(tok_pumila),
+        &ProtocolRequest::query("read-p", "from tasks"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let p_rows = serde_json::from_str::<ProtocolResponse>(&p_body)
+        .unwrap()
+        .typed_rows::<TaskRow>()
+        .unwrap();
+    assert_eq!(
+        p_rows,
+        vec![TaskRow {
+            id: 1,
+            title: "pumila-row".into(),
+        }]
+    );
+
+    // Wait for idle auto-close
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, h_body) = raw_http_request(
+            &server.http_addr,
+            "GET",
+            "/v1/health",
+            &[("Authorization", &format!("Bearer {tok_pumila}"))],
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let h: serde_json::Value = serde_json::from_str(&h_body).unwrap();
+        if h["open_dbs"] == 0 {
+            assert_eq!(h["idle_dbs"], 2);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "idle DBs did not auto-close: {h}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // Transparent reopen after idle close + measure cold vs warm HTTP latency
+    let cold_started = std::time::Instant::now();
+    let (status, reopen_body) = post_query(
+        &server.http_addr,
+        Some(tok_timegrass),
+        &ProtocolRequest::query("reopen-tg", "from tasks"),
+    )
+    .await;
+    let cold_ms = cold_started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(status, 200);
+    let tg_rows = serde_json::from_str::<ProtocolResponse>(&reopen_body)
+        .unwrap()
+        .typed_rows::<TaskRow>()
+        .unwrap();
+    assert_eq!(
+        tg_rows,
+        vec![TaskRow {
+            id: 1,
+            title: "timegrass-row".into(),
+        }]
+    );
+
+    let warm_started = std::time::Instant::now();
+    for i in 0..10_u32 {
+        let (status, body) = post_query(
+            &server.http_addr,
+            Some(tok_timegrass),
+            &ProtocolRequest::query(format!("warm-tg-{i}"), "from tasks"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let resp: ProtocolResponse = serde_json::from_str(&body).unwrap();
+        assert!(resp.ok);
+    }
+    let warm_avg_ms = warm_started.elapsed().as_secs_f64() * 1000.0 / 10.0;
+    eprintln!(
+        "[cli multi-db HTTP benchmark] cold_reopen={cold_ms:.2}ms warm_query_avg={warm_avg_ms:.2}ms"
+    );
+
+    server.shutdown();
+    check_database(&db_dir.join("pumila.redb"));
+    check_database(&db_dir.join("timegrass.redb"));
+
+    // 3. Reopen in --read-only mode using --tokens-env
+    let mut ro_server = RunningServer::start(
+        &[
+            "--db-dir",
+            db_dir.to_str().unwrap(),
+            "--tokens-env",
+            "UNIONID_HUB_TOKENS",
+            "--read-only",
+            "--no-tcp",
+            "--http-addr",
+            "127.0.0.1:0",
+            "--idle-close-secs",
+            "0",
+        ],
+        &[(
+            "UNIONID_HUB_TOKENS",
+            &format!("pumila={tok_pumila},timegrass={tok_timegrass}"),
+        )],
+        false,
+    );
+    let (status, ro_health) = raw_http_request(
+        &ro_server.http_addr,
+        "GET",
+        "/health",
+        &[("Authorization", &format!("Bearer {tok_pumila}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let ro_health_json: serde_json::Value = serde_json::from_str(&ro_health).unwrap();
+    assert_eq!(ro_health_json["read_only"], true);
+
+    let (status, ro_write) = post_query(
+        &ro_server.http_addr,
+        Some(tok_pumila),
+        &ProtocolRequest::query("ro-write", "insert tasks {id = 2, title = \"blocked\"}"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let ro_write_resp: ProtocolResponse = serde_json::from_str(&ro_write).unwrap();
+    assert!(!ro_write_resp.ok);
+    assert_eq!(ro_write_resp.error.unwrap().code, "E_READ_ONLY");
+
+    ro_server.shutdown();
+    check_database(&db_dir.join("pumila.redb"));
+    check_database(&db_dir.join("timegrass.redb"));
+}

@@ -280,16 +280,62 @@ enum Command {
         #[arg(long, requires = "http_addr", value_name = "ENV_VAR")]
         http_auth_token_env: Option<String>,
         /// Store data in a durable redb database.
-        #[arg(long, conflicts_with_all = ["wal_path", "snapshot_path", "snapshot_every"])]
+        #[arg(long, conflicts_with_all = ["db_dir", "wal_path", "snapshot_path", "snapshot_every"])]
         db: Option<PathBuf>,
+        /// Serve multiple isolated <name>.redb databases from this directory using per-DB Bearer tokens.
+        #[arg(
+            long,
+            value_name = "DIR",
+            requires = "http_addr",
+            conflicts_with_all = [
+                "db",
+                "wal_path",
+                "snapshot_path",
+                "snapshot_every",
+                "http_auth_token_env",
+                "receipt_retention_seconds"
+            ]
+        )]
+        db_dir: Option<PathBuf>,
+        /// Path to a newline-delimited db_name=token mapping file for --db-dir mode.
+        #[arg(
+            long,
+            alias = "auth-tokens-file",
+            value_name = "PATH",
+            requires = "db_dir",
+            conflicts_with = "tokens_env"
+        )]
+        tokens_file: Option<PathBuf>,
+        /// Environment variable containing db_name=token mappings (newline or comma separated) for --db-dir mode.
+        #[arg(
+            long,
+            alias = "auth-tokens-env",
+            value_name = "ENV_VAR",
+            requires = "db_dir",
+            conflicts_with = "tokens_file"
+        )]
+        tokens_env: Option<String>,
+        /// Automatically close idle databases after this many seconds in --db-dir mode (0 disables auto-close).
+        #[arg(
+            long,
+            default_value_t = server::DEFAULT_IDLE_CLOSE_SECS,
+            value_name = "SECONDS"
+        )]
+        idle_close_secs: u64,
+        /// Per-database redb read cache size in MiB (defaults to 4 MiB in --db-dir mode).
+        #[arg(long, value_name = "MIB")]
+        redb_cache_mb: Option<usize>,
+        /// Worker thread count for the Tokio HTTP runtime.
+        #[arg(long, requires = "http_addr", value_name = "THREADS")]
+        worker_threads: Option<usize>,
         #[arg(long)]
         wal_path: Option<PathBuf>,
         #[arg(long)]
         snapshot_path: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
         snapshot_every: usize,
-        /// Reject every mutating request; requires --db.
-        #[arg(long, requires = "db")]
+        /// Reject every mutating request; requires --db or --db-dir.
+        #[arg(long)]
         read_only: bool,
         /// Opt in to cleanup; pruned keys can execute again. Requires trusted UTC.
         #[arg(long)]
@@ -1225,6 +1271,12 @@ fn run(args: Args) -> Result<(), String> {
             http_request_timeout_ms,
             http_auth_token_env,
             db,
+            db_dir,
+            tokens_file,
+            tokens_env,
+            idle_close_secs,
+            redb_cache_mb,
+            worker_threads,
             wal_path,
             snapshot_path,
             snapshot_every,
@@ -1242,6 +1294,11 @@ fn run(args: Args) -> Result<(), String> {
             server::run_server_with_options(server::ServerOptions {
                 addr,
                 db_path: db,
+                db_dir,
+                tokens_file,
+                tokens_env,
+                idle_close_secs,
+                redb_cache_mb,
                 wal_path,
                 snapshot_path,
                 snapshot_every,
@@ -1260,6 +1317,7 @@ fn run(args: Args) -> Result<(), String> {
                     no_tcp,
                     request_timeout_ms: http_request_timeout_ms,
                     auth_token_env: http_auth_token_env,
+                    worker_threads,
                 }),
             })
         }

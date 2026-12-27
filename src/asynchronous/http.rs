@@ -36,7 +36,7 @@ pub const QUERY_PATH: &str = "/v1/query";
 pub const STREAM_PATH: &str = "/v1/stream";
 pub const CANCEL_PATH: &str = "/v1/stream/cancel";
 
-const MAX_BEARER_TOKEN_BYTES: usize = 4_096;
+pub(crate) const MAX_BEARER_TOKEN_BYTES: usize = 4_096;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -79,30 +79,35 @@ impl std::fmt::Debug for BearerAuth {
     }
 }
 
+pub(crate) fn validate_bearer_token(token: &str) -> Result<(), Error> {
+    if token.is_empty() {
+        return Err(Error::new(
+            "E_CONFIG",
+            "HTTP bearer token must not be empty",
+        ));
+    }
+    if token.len() > MAX_BEARER_TOKEN_BYTES {
+        return Err(Error::new(
+            "E_CONFIG",
+            format!("HTTP bearer token exceeds {MAX_BEARER_TOKEN_BYTES} byte limit"),
+        ));
+    }
+    if token
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(Error::new(
+            "E_CONFIG",
+            "HTTP bearer token must not contain whitespace or control characters",
+        ));
+    }
+    Ok(())
+}
+
 impl BearerAuth {
     /// Build a constant-time verifier for a non-empty single-token secret.
     pub fn new(token: &str) -> Result<Self, Error> {
-        if token.is_empty() {
-            return Err(Error::new(
-                "E_CONFIG",
-                "HTTP bearer token must not be empty",
-            ));
-        }
-        if token.len() > MAX_BEARER_TOKEN_BYTES {
-            return Err(Error::new(
-                "E_CONFIG",
-                format!("HTTP bearer token exceeds {MAX_BEARER_TOKEN_BYTES} byte limit"),
-            ));
-        }
-        if token
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        {
-            return Err(Error::new(
-                "E_CONFIG",
-                "HTTP bearer token must not contain whitespace or control characters",
-            ));
-        }
+        validate_bearer_token(token)?;
         let mut key = [0_u8; 32];
         getrandom::fill(&mut key).map_err(|error| {
             Error::new(
@@ -154,7 +159,7 @@ impl BearerAuth {
     }
 }
 
-fn parse_bearer_header(raw: &[u8]) -> Option<&[u8]> {
+pub(crate) fn parse_bearer_header(raw: &[u8]) -> Option<&[u8]> {
     if raw.len() <= 7 || !raw[..6].eq_ignore_ascii_case(b"Bearer") || raw[6] != b' ' {
         return None;
     }
@@ -162,10 +167,10 @@ fn parse_bearer_header(raw: &[u8]) -> Option<&[u8]> {
 }
 
 #[derive(Serialize)]
-struct HttpAuthErrorResponse {
-    version: u32,
-    ok: bool,
-    error: Error,
+pub(crate) struct HttpAuthErrorResponse {
+    pub(crate) version: u32,
+    pub(crate) ok: bool,
+    pub(crate) error: Error,
 }
 
 #[derive(Clone)]

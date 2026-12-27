@@ -851,7 +851,23 @@ impl Engine {
     /// Open the durable redb backend. Every mutating source request is
     /// committed as one synchronous, two-phase redb transaction.
     pub fn open_redb(path: impl Into<PathBuf>) -> Result<Self> {
-        let (redb, db, receipts, source, open_profile) = RedbStore::open(path)?;
+        Self::open_redb_with_optional_cache_size(path, None)
+    }
+
+    /// Open the durable redb backend with an explicit redb cache size in bytes.
+    pub fn open_redb_with_cache_size(
+        path: impl Into<PathBuf>,
+        cache_size_bytes: usize,
+    ) -> Result<Self> {
+        Self::open_redb_with_optional_cache_size(path, Some(cache_size_bytes))
+    }
+
+    pub(crate) fn open_redb_with_optional_cache_size(
+        path: impl Into<PathBuf>,
+        cache_size_bytes: Option<usize>,
+    ) -> Result<Self> {
+        let (redb, db, receipts, source, open_profile) =
+            RedbStore::open_with_cache_size(path, cache_size_bytes)?;
         Ok(Self {
             committed: Arc::new(CommittedView::new(db, source, Arc::new(receipts))?),
             durable: Some(Box::new(redb)),
@@ -881,6 +897,22 @@ impl Engine {
     /// boundary. A missing path is rejected instead of creating an empty
     /// database that could hide a deployment mistake.
     pub fn open_redb_read_only(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_redb_read_only_with_optional_cache_size(path, None)
+    }
+
+    /// Open an existing durable redb database in read-only mode with an
+    /// explicit redb cache size in bytes.
+    pub fn open_redb_read_only_with_cache_size(
+        path: impl Into<PathBuf>,
+        cache_size_bytes: usize,
+    ) -> Result<Self> {
+        Self::open_redb_read_only_with_optional_cache_size(path, Some(cache_size_bytes))
+    }
+
+    pub(crate) fn open_redb_read_only_with_optional_cache_size(
+        path: impl Into<PathBuf>,
+        cache_size_bytes: Option<usize>,
+    ) -> Result<Self> {
         let path = path.into();
         if !path.is_file() {
             return Err(Error::new(
@@ -891,7 +923,8 @@ impl Engine {
                 ),
             ));
         }
-        Self::open_redb(path).map(|engine| engine.with_read_only(true))
+        Self::open_redb_with_optional_cache_size(path, cache_size_bytes)
+            .map(|engine| engine.with_read_only(true))
     }
 
     /// Configure this Engine as a read-only execution boundary.

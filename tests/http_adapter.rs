@@ -378,3 +378,345 @@ async fn bearer_auth_middleware_guards_every_route_and_redacts_secrets() {
         assert_eq!(ok.status(), StatusCode::OK);
     }
 }
+
+fn temp_test_dir(prefix: &str) -> std::path::PathBuf {
+    let mut nonce = [0_u8; 8];
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    for (i, byte) in nonce.iter_mut().enumerate() {
+        *byte = ((nanos >> ((i % 8) * 8)) as u8) ^ (i as u8).wrapping_mul(31);
+    }
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("unionid-{prefix}-{pid}-{hex}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+async fn post_json_authed<T: Serialize>(
+    app: &axum::Router,
+    path: &str,
+    token: &str,
+    value: &T,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            HttpRequest::post(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(value).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[test]
+fn multi_db_token_router_validates_names_rejects_traversal_and_redacts_secrets() {
+    use unionid::asynchronous::multi_db::{TokenRouter, validate_db_name};
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../etc",
+        "a/b",
+        "a\\b",
+        "app.redb",
+        "has space",
+        "bad\nname",
+        &"a".repeat(129),
+    ] {
+        assert!(validate_db_name(bad).is_err(), "must reject '{bad}'");
+    }
+    for good in ["pumila", "timegrass", "app-01", "app_02", "A1_b-2"] {
+        assert!(validate_db_name(good).is_ok(), "must accept '{good}'");
+    }
+
+    assert!(TokenRouter::parse_lines("").is_err());
+    assert!(TokenRouter::parse_lines("# comment only\n\n").is_err());
+    assert!(TokenRouter::parse_lines("missing_equals").is_err());
+    assert!(TokenRouter::parse_lines("../escape=tok_1").is_err());
+    assert!(TokenRouter::parse_lines("a=dup_tok\nb=dup_tok\n").is_err());
+    assert!(TokenRouter::parse_lines("a=bad token\n").is_err());
+
+    let router = TokenRouter::parse_lines(
+        "# per-db tokens\npumila = tok_pumila_abc==\n\ntimegrass = tok_timegrass_xyz\n",
+    )
+    .unwrap();
+    assert_eq!(router.db_names(), &["pumila", "timegrass"]);
+    assert_eq!(router.resolve_token("tok_pumila_abc=="), Some("pumila"));
+    assert_eq!(router.resolve_token("tok_timegrass_xyz"), Some("timegrass"));
+    assert_eq!(router.resolve_token("tok_unknown"), None);
+
+    let debug = format!("{router:?}");
+    assert!(debug.contains("[redacted]"));
+    assert!(!debug.contains("tok_pumila_abc=="));
+    assert!(!debug.contains("tok_timegrass_xyz"));
+
+    let env_router =
+        TokenRouter::parse_env_value("alpha=tok_a1, beta=tok_b2\ngamma=tok_g3").unwrap();
+    assert_eq!(env_router.db_names(), &["alpha", "beta", "gamma"]);
+    assert_eq!(env_router.resolve_token("tok_b2"), Some("beta"));
+}
+
+#[tokio::test]
+async fn multi_db_router_enforces_strict_isolation_lazy_open_idle_close_and_concurrency() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    use unionid::asynchronous::multi_db::{self, MultiDbConfig, MultiDbPool, TokenRouter};
+
+    let dir = temp_test_dir("multi-db-adapter");
+    let tok_alpha = "tok_alpha_secret_1111";
+    let tok_beta = "tok_beta_secret_2222";
+    let token_router = TokenRouter::from_pairs([("alpha", tok_alpha), ("beta", tok_beta)]).unwrap();
+    let pool = MultiDbPool::new(
+        MultiDbConfig {
+            db_dir: dir.clone(),
+            read_only: false,
+            idle_close: Some(Duration::from_secs(1)),
+            redb_cache_bytes: 4 * 1024 * 1024,
+        },
+        token_router.db_names(),
+    )
+    .unwrap();
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let reaper = pool.spawn_reaper(Arc::clone(&shutdown)).unwrap();
+    let app = multi_db::router(
+        pool.clone(),
+        Config::default(),
+        token_router,
+        Some(Arc::clone(&shutdown)),
+    );
+
+    // 1. Missing and invalid tokens -> 401 without echoing secrets
+    let unauth = app
+        .clone()
+        .oneshot(
+            HttpRequest::get(multi_db::LEGACY_HEALTH_PATH)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong = app
+        .clone()
+        .oneshot(
+            HttpRequest::get(http::HEALTH_PATH)
+                .header("authorization", "Bearer wrong_probe_token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    let wrong_text =
+        String::from_utf8(to_bytes(wrong.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+    assert!(!wrong_text.contains(tok_alpha));
+    assert!(!wrong_text.contains("wrong_probe_token"));
+
+    // 2. GET /health and GET /v1/health do not wake idle DBs
+    for health_path in [multi_db::LEGACY_HEALTH_PATH, http::HEALTH_PATH] {
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(health_path)
+                    .header("authorization", format!("Bearer {tok_alpha}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "version": 1,
+                "ok": true,
+                "db": "alpha",
+                "read_only": false,
+                "open_dbs": 0,
+                "idle_dbs": 2,
+            })
+        );
+    }
+    assert!(!pool.is_open("alpha"));
+    assert!(!pool.is_open("beta"));
+
+    // 3. First query lazily opens alpha only
+    let ddl = "type Item =\n  id int\n  label text\ntable items Item\n  key id";
+    let resp = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        tok_alpha,
+        &ProtocolRequest::query("alpha-ddl", ddl),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ddl_resp: ProtocolResponse =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(ddl_resp.ok, "{}", ddl_resp.message);
+    assert!(pool.is_open("alpha"));
+    assert!(!pool.is_open("beta"));
+
+    let resp = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        tok_alpha,
+        &ProtocolRequest::query(
+            "alpha-insert",
+            "insert items {id = 1, label = \"alpha-secret\"}",
+        ),
+    )
+    .await;
+    let ins_resp: ProtocolResponse =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(ins_resp.ok, "{}", ins_resp.message);
+
+    // 4. Concurrent cold open on beta + concurrent reads on alpha & beta
+    let beta_ddl = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        tok_beta,
+        &ProtocolRequest::query("beta-ddl", ddl),
+    )
+    .await;
+    let beta_ddl_resp: ProtocolResponse =
+        serde_json::from_slice(&to_bytes(beta_ddl.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(beta_ddl_resp.ok);
+
+    let mut handles = Vec::new();
+    for i in 1..=8_i64 {
+        let app_clone = app.clone();
+        handles.push(tokio::spawn(async move {
+            let r = post_json_authed(
+                &app_clone,
+                http::QUERY_PATH,
+                tok_beta,
+                &ProtocolRequest::query(
+                    format!("beta-ins-{i}"),
+                    format!("insert items {{id = {i}, label = \"beta-{i}\"}}"),
+                ),
+            )
+            .await;
+            let body: ProtocolResponse =
+                serde_json::from_slice(&to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert!(body.ok, "{}", body.message);
+        }));
+    }
+    for i in 1..=8_i64 {
+        let app_clone = app.clone();
+        handles.push(tokio::spawn(async move {
+            let r = post_json_authed(
+                &app_clone,
+                http::QUERY_PATH,
+                tok_alpha,
+                &ProtocolRequest::query(format!("alpha-read-{i}"), "from items | sort id"),
+            )
+            .await;
+            let body: ProtocolResponse =
+                serde_json::from_slice(&to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert!(body.ok, "{}", body.message);
+            let rows = body.typed_rows::<Item>().unwrap();
+            assert_eq!(
+                rows,
+                vec![Item {
+                    id: 1,
+                    label: "alpha-secret".into(),
+                }]
+            );
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    // Verify strict cross-DB isolation
+    let beta_read = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        tok_beta,
+        &ProtocolRequest::query("beta-read", "from items | sort id"),
+    )
+    .await;
+    let beta_rows = serde_json::from_slice::<ProtocolResponse>(
+        &to_bytes(beta_read.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .unwrap()
+    .typed_rows::<Item>()
+    .unwrap();
+    assert_eq!(beta_rows.len(), 8);
+    assert!(beta_rows.iter().all(|row| row.label.starts_with("beta-")));
+
+    // 5. Wait for idle auto-close (1s idle timeout + reaper tick)
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pool.stats().open_dbs > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(pool.stats().open_dbs, 0, "idle DBs must auto-close");
+    assert_eq!(pool.stats().idle_dbs, 2);
+
+    // Confirm OS file lock on alpha.redb is actually released while server stays up
+    {
+        let direct = Engine::open_redb(dir.join("alpha.redb")).unwrap();
+        drop(direct);
+    }
+
+    // 6. Measure cold-reopen latency and warm-query latency
+    let cold_started = Instant::now();
+    let cold_resp = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        tok_alpha,
+        &ProtocolRequest::query("alpha-reopen", "from items | sort id"),
+    )
+    .await;
+    let cold_elapsed = cold_started.elapsed();
+    let cold_body: ProtocolResponse =
+        serde_json::from_slice(&to_bytes(cold_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(cold_body.ok);
+    assert_eq!(cold_body.typed_rows::<Item>().unwrap().len(), 1);
+    assert!(pool.is_open("alpha"));
+    assert!(!pool.is_open("beta"));
+
+    let warm_iters = 20_u32;
+    let warm_started = Instant::now();
+    for i in 0..warm_iters {
+        let warm_resp = post_json_authed(
+            &app,
+            http::QUERY_PATH,
+            tok_alpha,
+            &ProtocolRequest::query(format!("alpha-warm-{i}"), "from items | sort id"),
+        )
+        .await;
+        let warm_body: ProtocolResponse =
+            serde_json::from_slice(&to_bytes(warm_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(warm_body.ok);
+    }
+    let warm_avg = warm_started.elapsed() / warm_iters;
+    eprintln!(
+        "[multi-db benchmark] cold_reopen={:.2}ms warm_query_avg={:.2}ms (n={warm_iters})",
+        cold_elapsed.as_secs_f64() * 1000.0,
+        warm_avg.as_secs_f64() * 1000.0
+    );
+
+    shutdown.store(true, Ordering::Release);
+    reaper.abort();
+    let _ = reaper.await;
+    drop(app);
+    drop(pool);
+    let _ = std::fs::remove_dir_all(&dir);
+}
