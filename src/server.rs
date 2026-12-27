@@ -40,6 +40,9 @@ const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const EXECUTION_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_HTTP_REQUEST_TIMEOUT_MS: u64 = 25_000;
+pub const DEFAULT_IDLE_CLOSE_SECS: u64 = 300;
+pub const DEFAULT_MULTI_DB_REDB_CACHE_MB: usize = 4;
+pub const MAX_REDB_CACHE_MB: usize = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpServerOptions {
@@ -47,12 +50,18 @@ pub struct HttpServerOptions {
     pub no_tcp: bool,
     pub request_timeout_ms: u64,
     pub auth_token_env: Option<String>,
+    pub worker_threads: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     pub addr: String,
     pub db_path: Option<PathBuf>,
+    pub db_dir: Option<PathBuf>,
+    pub tokens_file: Option<PathBuf>,
+    pub tokens_env: Option<String>,
+    pub idle_close_secs: u64,
+    pub redb_cache_mb: Option<usize>,
     pub wal_path: Option<PathBuf>,
     pub snapshot_path: Option<PathBuf>,
     pub snapshot_every: usize,
@@ -1557,6 +1566,11 @@ pub fn run_server_with_receipt_retention(
     run_server_with_options(ServerOptions {
         addr: addr.to_owned(),
         db_path,
+        db_dir: None,
+        tokens_file: None,
+        tokens_env: None,
+        idle_close_secs: DEFAULT_IDLE_CLOSE_SECS,
+        redb_cache_mb: None,
         wal_path,
         snapshot_path,
         snapshot_every,
@@ -1572,16 +1586,35 @@ struct ValidatedHttpOptions {
     no_tcp: bool,
     config: crate::asynchronous::http::Config,
     bearer_auth: Option<crate::asynchronous::http::BearerAuth>,
+    worker_threads: Option<usize>,
 }
 
 #[cfg(feature = "http")]
-fn validate_http_options(options: &HttpServerOptions) -> Result<ValidatedHttpOptions, String> {
+fn build_http_runtime(worker_threads: Option<usize>) -> Result<tokio::runtime::Runtime, String> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(threads) = worker_threads {
+        builder.worker_threads(threads);
+    }
+    builder
+        .build()
+        .map_err(|error| format!("start HTTP runtime: {error}"))
+}
+
+#[cfg(feature = "http")]
+fn validate_http_options(
+    options: &HttpServerOptions,
+    require_single_bearer_for_non_loopback: bool,
+) -> Result<ValidatedHttpOptions, String> {
     use std::net::ToSocketAddrs;
 
     if !(1..=MAX_HTTP_REQUEST_TIMEOUT_MS).contains(&options.request_timeout_ms) {
         return Err(format!(
             "E_CONFIG: --http-request-timeout-ms must be between 1 and {MAX_HTTP_REQUEST_TIMEOUT_MS}"
         ));
+    }
+    if options.worker_threads == Some(0) {
+        return Err("E_CONFIG: --worker-threads must be at least 1".into());
     }
     let bearer_auth = match &options.auth_token_env {
         Some(env_name) => {
@@ -1627,7 +1660,10 @@ fn validate_http_options(options: &HttpServerOptions) -> Result<ValidatedHttpOpt
             options.addr
         ));
     }
-    if bearer_auth.is_none() && addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+    if require_single_bearer_for_non_loopback
+        && bearer_auth.is_none()
+        && addrs.iter().any(|addr| !addr.ip().is_loopback())
+    {
         return Err("E_CONFIG: non-loopback --http-addr requires --http-auth-token-env".into());
     }
     Ok(ValidatedHttpOptions {
@@ -1637,7 +1673,57 @@ fn validate_http_options(options: &HttpServerOptions) -> Result<ValidatedHttpOpt
             request_timeout: Duration::from_millis(options.request_timeout_ms),
         },
         bearer_auth,
+        worker_threads: options.worker_threads,
     })
+}
+
+#[cfg(feature = "http")]
+fn load_token_router(
+    tokens_file: Option<&std::path::Path>,
+    tokens_env: Option<&str>,
+) -> Result<crate::asynchronous::multi_db::TokenRouter, String> {
+    match (tokens_file, tokens_env) {
+        (Some(path), None) => {
+            let contents = std::fs::read_to_string(path).map_err(|error| {
+                format!("E_CONFIG: read --tokens-file '{}': {error}", path.display())
+            })?;
+            crate::asynchronous::multi_db::TokenRouter::parse_lines(&contents)
+                .map_err(|error| error.to_string())
+        }
+        (None, Some(env_name)) => {
+            if env_name.trim().is_empty() {
+                return Err(
+                    "E_CONFIG: --tokens-env must name a non-empty environment variable".into(),
+                );
+            }
+            let value = match std::env::var(env_name) {
+                Ok(value) if !value.trim().is_empty() => value,
+                Ok(_) => {
+                    return Err(format!(
+                        "E_CONFIG: multi-DB tokens environment variable '{env_name}' is empty"
+                    ));
+                }
+                Err(std::env::VarError::NotPresent) => {
+                    return Err(format!(
+                        "E_CONFIG: multi-DB tokens environment variable '{env_name}' is not set"
+                    ));
+                }
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!(
+                        "E_CONFIG: multi-DB tokens environment variable '{env_name}' must be valid UTF-8"
+                    ));
+                }
+            };
+            crate::asynchronous::multi_db::TokenRouter::parse_env_value(&value)
+                .map_err(|error| error.to_string())
+        }
+        (Some(_), Some(_)) => {
+            Err("E_CONFIG: specify only one of --tokens-file or --tokens-env".into())
+        }
+        (None, None) => {
+            Err("E_CONFIG: --db-dir requires either --tokens-file or --tokens-env".into())
+        }
+    }
 }
 
 #[cfg(feature = "http")]
@@ -1646,15 +1732,13 @@ fn serve_http_until(
     engine: ConcurrentEngine,
     config: crate::asynchronous::http::Config,
     bearer_auth: Option<crate::asynchronous::http::BearerAuth>,
+    worker_threads: Option<usize>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
     std_listener
         .set_nonblocking(true)
         .map_err(|error| format!("set HTTP listener nonblocking: {error}"))?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("start HTTP runtime: {error}"))?;
+    let runtime = build_http_runtime(worker_threads)?;
     let app = crate::asynchronous::http::router_with_options(
         engine,
         config,
@@ -1690,10 +1774,70 @@ fn serve_http_until(
     result
 }
 
+#[cfg(feature = "http")]
+fn serve_multi_db_http_until(
+    std_listener: TcpListener,
+    pool: crate::asynchronous::multi_db::MultiDbPool,
+    config: crate::asynchronous::http::Config,
+    token_router: crate::asynchronous::multi_db::TokenRouter,
+    worker_threads: Option<usize>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), String> {
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("set HTTP listener nonblocking: {error}"))?;
+    let runtime = build_http_runtime(worker_threads)?;
+    let app = crate::asynchronous::multi_db::router(
+        pool.clone(),
+        config,
+        token_router,
+        Some(Arc::clone(&shutdown)),
+    );
+    let drain_timeout = config.request_timeout + Duration::from_secs(1);
+    let result = runtime.block_on(async move {
+        use std::future::IntoFuture;
+
+        let reaper = pool.spawn_reaper(Arc::clone(&shutdown));
+        let listener = tokio::net::TcpListener::from_std(std_listener)
+            .map_err(|error| format!("adopt HTTP listener: {error}"))?;
+        let shutdown_signal = Arc::clone(&shutdown);
+        let serve_future = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !shutdown_signal.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .into_future();
+        tokio::pin!(serve_future);
+        let serve_result = tokio::select! {
+            result = &mut serve_future => result.map_err(|error| format!("serve HTTP: {error}")),
+            () = async {
+                while !shutdown.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                tokio::time::sleep(drain_timeout).await;
+            } => Ok(()),
+        };
+        shutdown.store(true, Ordering::Release);
+        if let Some(handle) = reaper {
+            handle.abort();
+            let _ = handle.await;
+        }
+        serve_result
+    });
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
 pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
     let ServerOptions {
         addr,
         db_path,
+        db_dir,
+        tokens_file,
+        tokens_env,
+        idle_close_secs,
+        redb_cache_mb,
         wal_path,
         snapshot_path,
         snapshot_every,
@@ -1701,6 +1845,119 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
         retention,
         http,
     } = options;
+
+    if let Some(mb) = redb_cache_mb
+        && !(1..=MAX_REDB_CACHE_MB).contains(&mb)
+    {
+        return Err(format!(
+            "E_CONFIG: --redb-cache-mb must be between 1 and {MAX_REDB_CACHE_MB}"
+        ));
+    }
+
+    if let Some(db_dir) = db_dir {
+        if db_path.is_some()
+            || wal_path.is_some()
+            || snapshot_path.is_some()
+            || snapshot_every > 0
+            || retention.is_some()
+        {
+            return Err(
+                "E_CONFIG: --db-dir cannot be combined with --db, WAL/snapshot, or receipt retention options"
+                    .into(),
+            );
+        }
+        #[cfg(not(feature = "http"))]
+        {
+            let _ = (
+                db_dir,
+                tokens_file,
+                tokens_env,
+                idle_close_secs,
+                read_only,
+                http,
+            );
+            return Err("E_CONFIG: --db-dir requires building unionid with --features http".into());
+        }
+        #[cfg(feature = "http")]
+        {
+            let http = http
+                .ok_or_else(|| "E_CONFIG: --db-dir requires --http-addr and --no-tcp".to_owned())?;
+            if !http.no_tcp {
+                return Err("E_CONFIG: --db-dir requires --no-tcp".into());
+            }
+            if http.auth_token_env.is_some() {
+                return Err(
+                    "E_CONFIG: --db-dir cannot be combined with --http-auth-token-env; use --tokens-file or --tokens-env"
+                        .into(),
+                );
+            }
+            let validated = validate_http_options(&http, false)?;
+            let token_router = load_token_router(tokens_file.as_deref(), tokens_env.as_deref())?;
+            if read_only {
+                if !db_dir.is_dir() {
+                    return Err(format!(
+                        "E_CONFIG: read-only --db-dir '{}' does not exist or is not a directory",
+                        db_dir.display()
+                    ));
+                }
+            } else if db_dir.exists() {
+                if !db_dir.is_dir() {
+                    return Err(format!(
+                        "E_CONFIG: --db-dir '{}' is not a directory",
+                        db_dir.display()
+                    ));
+                }
+            } else {
+                std::fs::create_dir_all(&db_dir).map_err(|error| {
+                    format!("E_IO: create --db-dir '{}': {error}", db_dir.display())
+                })?;
+            }
+            let cache_mb = redb_cache_mb.unwrap_or(DEFAULT_MULTI_DB_REDB_CACHE_MB);
+            let pool = crate::asynchronous::multi_db::MultiDbPool::new(
+                crate::asynchronous::multi_db::MultiDbConfig {
+                    db_dir,
+                    read_only,
+                    idle_close: (idle_close_secs > 0).then(|| Duration::from_secs(idle_close_secs)),
+                    redb_cache_bytes: cache_mb * 1024 * 1024,
+                },
+                token_router.db_names(),
+            )
+            .map_err(|error| error.to_string())?;
+            let listener = TcpListener::bind(validated.addrs.as_slice())
+                .map_err(|e| format!("bind HTTP {}: {e}", http.addr))?;
+            println!(
+                "unionid HTTP server listening on http://{}",
+                listener.local_addr().map_err(|e| e.to_string())?
+            );
+            std::io::stdout().flush().map_err(|e| e.to_string())?;
+
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let signal = Arc::clone(&shutdown);
+            ctrlc::set_handler(move || signal.store(true, Ordering::Release))
+                .map_err(|error| format!("install shutdown handler: {error}"))?;
+
+            let result = serve_multi_db_http_until(
+                listener,
+                pool.clone(),
+                validated.config,
+                token_router,
+                validated.worker_threads,
+                shutdown,
+            );
+            let final_stats = pool.stats();
+            drop(pool);
+            result?;
+            eprintln!(
+                "unionid multi-DB HTTP server stopped: configured_dbs={}, open_dbs_at_shutdown={}",
+                final_stats.configured_dbs, final_stats.open_dbs
+            );
+            return Ok(());
+        }
+    }
+
+    if tokens_file.is_some() || tokens_env.is_some() {
+        return Err("E_CONFIG: --tokens-file and --tokens-env require --db-dir".into());
+    }
     if let Some(schedule) = retention {
         schedule.validate().map_err(|error| error.to_string())?;
         if read_only || wal_path.is_some() || snapshot_path.is_some() || snapshot_every > 0 {
@@ -1711,22 +1968,28 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
         return Err("E_CONFIG: --db cannot be combined with WAL or snapshot options".into());
     }
     if read_only && db_path.is_none() {
-        return Err("E_CONFIG: --read-only requires --db".into());
+        return Err("E_CONFIG: --read-only requires --db or --db-dir".into());
     }
     #[cfg(not(feature = "http"))]
     if http.is_some() {
         return Err("E_CONFIG: --http-addr requires building unionid with --features http".into());
     }
     #[cfg(feature = "http")]
-    let validated_http = http.as_ref().map(validate_http_options).transpose()?;
+    let validated_http = http
+        .as_ref()
+        .map(|options| validate_http_options(options, true))
+        .transpose()?;
     #[cfg(feature = "http")]
     let no_tcp = validated_http.as_ref().is_some_and(|http| http.no_tcp);
     #[cfg(not(feature = "http"))]
     let no_tcp = false;
 
+    let cache_size_bytes = redb_cache_mb.map(|mb| mb * 1024 * 1024);
     let engine = match db_path {
-        Some(path) if read_only => Engine::open_redb_read_only(path),
-        Some(path) => Engine::open_redb(path),
+        Some(path) if read_only => {
+            Engine::open_redb_read_only_with_optional_cache_size(path, cache_size_bytes)
+        }
+        Some(path) => Engine::open_redb_with_optional_cache_size(path, cache_size_bytes),
         None => Engine::open(wal_path, snapshot_path, snapshot_every),
     }
     .map_err(|e| e.to_string())?;
@@ -1741,7 +2004,12 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
         Some(validated) => {
             let listener = TcpListener::bind(validated.addrs.as_slice())
                 .map_err(|e| format!("bind HTTP {}: {e}", http.as_ref().unwrap().addr))?;
-            Some((listener, validated.config, validated.bearer_auth))
+            Some((
+                listener,
+                validated.config,
+                validated.bearer_auth,
+                validated.worker_threads,
+            ))
         }
         None => None,
     };
@@ -1753,7 +2021,7 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
         );
     }
     #[cfg(feature = "http")]
-    if let Some((listener, _, _)) = &bound_http {
+    if let Some((listener, _, _, _)) = &bound_http {
         println!(
             "unionid HTTP server listening on http://{}",
             listener.local_addr().map_err(|e| e.to_string())?
@@ -1781,7 +2049,7 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
 
     #[cfg(feature = "http")]
-    let http_thread = bound_http.map(|(http_listener, config, bearer_auth)| {
+    let http_thread = bound_http.map(|(http_listener, config, bearer_auth, worker_threads)| {
         let http_engine = concurrent.clone();
         let http_shutdown = Arc::clone(&shutdown);
         std::thread::spawn(move || {
@@ -1790,6 +2058,7 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
                 http_engine,
                 config,
                 bearer_auth,
+                worker_threads,
                 Arc::clone(&http_shutdown),
             );
             if result.is_err() {

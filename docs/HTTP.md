@@ -36,6 +36,26 @@ UNIONID_HTTP_TOKEN="$(openssl rand -hex 32)" \
 
 `--http-request-timeout-ms` 默认 `10000`，允许范围 `1..=25000`。指定 `--http-auth-token-env` 时，进程在打开数据库前读取该环境变量并以常量时间校验所有 HTTP 路由上的 `Authorization: Bearer <token>`（缺失或错误均返回 `401 Unauthorized` 与 `E_UNAUTHORIZED`，不回显或记录 token）；绑定非 loopback 地址时必须提供 `--http-auth-token-env`。`SIGINT`/`SIGTERM` 会优雅排空 HTTP 与 TCP 连接并释放 `redb` 独占文件锁。
 
+### 单进程多库目录模式（`--db-dir`）
+
+面向多个低流量应用的合并部署，可使用 `--db-dir` 在单进程内托管多个独立的 `<name>.redb` 文件，并按 `Authorization: Bearer <token>` 常量时间路由到对应数据库（现有 WASI/HTTP 客户端无需修改任何协议路径）：
+
+```bash
+unionid server \
+  --db-dir /data/dbs \
+  --tokens-file /etc/unionid/tokens.txt \
+  --no-tcp \
+  --http-addr 0.0.0.0:7879 \
+  --idle-close-secs 300 \
+  --redb-cache-mb 4 \
+  --worker-threads 2
+```
+
+- `--tokens-file <PATH>`（别名 `--auth-tokens-file`）：每行一条 `db_name=token`，忽略空行与 `#` 注释行；`--tokens-env <ENV>`（别名 `--auth-tokens-env`）支持换行或逗号分隔的 `db_name=token`。`db_name` 严格校验为 `[a-zA-Z0-9_-]+`，拒绝路径穿越。
+- 数据库在首个认证查询到达时按库细粒度锁惰性打开；活跃查询全部结束并空闲超过 `--idle-close-secs`（默认 `300`，`0` 表示不自动关闭）后由后台任务关闭句柄释放内存与文件锁。
+- `--redb-cache-mb` 限制每个已打开 `redb` 实例的读缓存上限（多库模式默认 `4` MiB）；`--worker-threads` 可限制 Tokio HTTP worker 线程数。
+- 认证后的 `GET /health` 与 `GET /v1/health` 返回 `{"version":1,"ok":true,"db":"<name>","read_only":<bool>,"open_dbs":<n>,"idle_dbs":<n>}`，不会唤醒处于休眠状态的数据库。
+
 最小嵌入式示例见 `cargo run --features http --example http_service -- app.redb`。`examples/todolist.rs` 继续展示包含应用管理路由、migration、restart 与 backup/restore 的完整旅程。
 
 核心查询 endpoint 是：

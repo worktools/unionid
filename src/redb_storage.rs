@@ -166,6 +166,7 @@ const JOURNAL_CHAIN_ID_MAX_BYTES: usize = 256;
 pub(crate) struct RedbStore {
     database: RedbDatabase,
     path: PathBuf,
+    cache_size_bytes: Option<usize>,
     committed: DurableHead,
     compaction_token: Option<[u8; 32]>,
     restore_layout: Option<StorageLayout>,
@@ -1252,8 +1253,30 @@ impl CommitFailure {
     }
 }
 
+fn open_redb_database(
+    path: &Path,
+    cache_size_bytes: Option<usize>,
+) -> std::result::Result<RedbDatabase, redb::DatabaseError> {
+    match cache_size_bytes {
+        Some(bytes) => {
+            let mut builder = RedbDatabase::builder();
+            builder.set_cache_size(bytes);
+            builder.create(path)
+        }
+        None => RedbDatabase::create(path),
+    }
+}
+
 impl RedbStore {
+    #[cfg(test)]
     pub(crate) fn open(path: impl Into<PathBuf>) -> Result<RedbOpen> {
+        Self::open_with_cache_size(path, None)
+    }
+
+    pub(crate) fn open_with_cache_size(
+        path: impl Into<PathBuf>,
+        cache_size_bytes: Option<usize>,
+    ) -> Result<RedbOpen> {
         let total_started = Instant::now();
         let path = resolve_path(path.into())?;
         if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
@@ -1263,7 +1286,7 @@ impl RedbStore {
         }
         let fresh = std::fs::metadata(&path).map_or(true, |metadata| metadata.len() == 0);
         let redb_started = Instant::now();
-        let database = RedbDatabase::create(&path).map_err(open_error)?;
+        let database = open_redb_database(&path, cache_size_bytes).map_err(open_error)?;
         let path = std::fs::canonicalize(&path)
             .map_err(|error| Error::new("E_IO", format!("resolve opened database: {error}")))?;
         let redb_open_micros = elapsed_micros(redb_started);
@@ -1272,6 +1295,7 @@ impl RedbStore {
         let mut store = Self {
             database,
             path,
+            cache_size_bytes,
             committed: DurableHead::from_prepared(&initial),
             compaction_token: None,
             restore_layout: None,
@@ -1460,7 +1484,7 @@ impl RedbStore {
                 "database disappeared during compaction; reopen and run an integrity check",
             )));
         }
-        self.database = RedbDatabase::create(&self.path).map_err(|error| {
+        self.database = open_redb_database(&self.path, self.cache_size_bytes).map_err(|error| {
             CommitFailure::Uncertain(storage_error(
                 "reopen redb database after compaction",
                 error,

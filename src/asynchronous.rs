@@ -16,6 +16,8 @@ use crate::server::ConcurrentEngine;
 
 #[cfg(feature = "http")]
 pub mod http;
+#[cfg(feature = "http")]
+pub mod multi_db;
 
 /// Run a blocking closure on the async runtime's blocking pool.
 pub async fn run<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> Result<T> {
