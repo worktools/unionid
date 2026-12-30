@@ -199,6 +199,98 @@ enum AgentFormat {
     Json,
 }
 
+#[derive(Debug, clap::Args)]
+struct ServerArgs {
+    #[arg(long, default_value = "127.0.0.1:7878")]
+    addr: String,
+    /// Disable the TCP listener; requires --http-addr.
+    #[arg(long, requires = "http_addr")]
+    no_tcp: bool,
+    /// Serve versioned HTTP v1 endpoints (/v1/health, /v1/query, /v1/stream, /v1/stream/cancel).
+    #[arg(long, value_name = "ADDR")]
+    http_addr: Option<String>,
+    /// Per-request HTTP execution deadline in milliseconds (1..=25000).
+    #[arg(
+        long,
+        default_value_t = server::DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+        value_name = "MILLISECONDS"
+    )]
+    http_request_timeout_ms: u64,
+    /// Environment variable containing the HTTP Bearer token (required for non-loopback --http-addr).
+    #[arg(long, requires = "http_addr", value_name = "ENV_VAR")]
+    http_auth_token_env: Option<String>,
+    /// Store data in a durable redb database.
+    #[arg(long, conflicts_with_all = ["db_dir", "wal_path", "snapshot_path", "snapshot_every"])]
+    db: Option<PathBuf>,
+    /// Serve multiple isolated <name>.redb databases from this directory using per-DB Bearer tokens.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "http_addr",
+        conflicts_with_all = [
+            "db",
+            "wal_path",
+            "snapshot_path",
+            "snapshot_every",
+            "http_auth_token_env",
+            "receipt_retention_seconds"
+        ]
+    )]
+    db_dir: Option<PathBuf>,
+    /// Path to a newline-delimited db_name=token mapping file for --db-dir mode.
+    #[arg(
+        long,
+        alias = "auth-tokens-file",
+        value_name = "PATH",
+        requires = "db_dir",
+        conflicts_with = "tokens_env"
+    )]
+    tokens_file: Option<PathBuf>,
+    /// Environment variable containing db_name=token mappings (newline or comma separated) for --db-dir mode.
+    #[arg(
+        long,
+        alias = "auth-tokens-env",
+        value_name = "ENV_VAR",
+        requires = "db_dir",
+        conflicts_with = "tokens_file"
+    )]
+    tokens_env: Option<String>,
+    /// Environment variable containing the opt-in admin Bearer token for /v1/admin/dbs lifecycle endpoints in --db-dir mode.
+    #[arg(long, value_name = "ENV_VAR", requires = "db_dir")]
+    admin_token_env: Option<String>,
+    /// Automatically close idle databases after this many seconds in --db-dir mode (0 disables auto-close).
+    #[arg(
+        long,
+        default_value_t = server::DEFAULT_IDLE_CLOSE_SECS,
+        value_name = "SECONDS"
+    )]
+    idle_close_secs: u64,
+    /// Per-database redb read cache size in MiB (defaults to 4 MiB in --db-dir mode).
+    #[arg(long, value_name = "MIB")]
+    redb_cache_mb: Option<usize>,
+    /// Worker thread count for the Tokio HTTP runtime.
+    #[arg(long, requires = "http_addr", value_name = "THREADS")]
+    worker_threads: Option<usize>,
+    #[arg(long)]
+    wal_path: Option<PathBuf>,
+    #[arg(long)]
+    snapshot_path: Option<PathBuf>,
+    #[arg(long, default_value_t = 0)]
+    snapshot_every: usize,
+    /// Reject every mutating request; requires --db or --db-dir.
+    #[arg(long)]
+    read_only: bool,
+    /// Opt in to cleanup; pruned keys can execute again. Requires trusted UTC.
+    #[arg(long)]
+    receipt_retention_seconds: Option<u64>,
+    /// Maintenance cadence (default 60 seconds); requires an explicit window.
+    #[arg(long, requires = "receipt_retention_seconds")]
+    receipt_retention_interval_seconds: Option<u64>,
+    /// Maximum receipts per pass (default 1000); requires an explicit window.
+    #[arg(long, requires = "receipt_retention_seconds")]
+    receipt_retention_max_receipts: Option<usize>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Print software, protocol, storage, codec, and target versions.
@@ -254,99 +346,15 @@ enum Command {
         command: Option<DocsCommand>,
     },
     /// Create a runnable starter project in a new or empty directory. / 在新目录或空目录创建可运行的入门项目。
-    Init { directory: PathBuf },
+    Init {
+        directory: PathBuf,
+    },
     /// Work with a Unionid source project. / 操作 Unionid 源码项目。
     Project {
         #[command(subcommand)]
         command: ProjectCommand,
     },
-    Server {
-        #[arg(long, default_value = "127.0.0.1:7878")]
-        addr: String,
-        /// Disable the TCP listener; requires --http-addr.
-        #[arg(long, requires = "http_addr")]
-        no_tcp: bool,
-        /// Serve versioned HTTP v1 endpoints (/v1/health, /v1/query, /v1/stream, /v1/stream/cancel).
-        #[arg(long, value_name = "ADDR")]
-        http_addr: Option<String>,
-        /// Per-request HTTP execution deadline in milliseconds (1..=25000).
-        #[arg(
-            long,
-            default_value_t = server::DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
-            value_name = "MILLISECONDS"
-        )]
-        http_request_timeout_ms: u64,
-        /// Environment variable containing the HTTP Bearer token (required for non-loopback --http-addr).
-        #[arg(long, requires = "http_addr", value_name = "ENV_VAR")]
-        http_auth_token_env: Option<String>,
-        /// Store data in a durable redb database.
-        #[arg(long, conflicts_with_all = ["db_dir", "wal_path", "snapshot_path", "snapshot_every"])]
-        db: Option<PathBuf>,
-        /// Serve multiple isolated <name>.redb databases from this directory using per-DB Bearer tokens.
-        #[arg(
-            long,
-            value_name = "DIR",
-            requires = "http_addr",
-            conflicts_with_all = [
-                "db",
-                "wal_path",
-                "snapshot_path",
-                "snapshot_every",
-                "http_auth_token_env",
-                "receipt_retention_seconds"
-            ]
-        )]
-        db_dir: Option<PathBuf>,
-        /// Path to a newline-delimited db_name=token mapping file for --db-dir mode.
-        #[arg(
-            long,
-            alias = "auth-tokens-file",
-            value_name = "PATH",
-            requires = "db_dir",
-            conflicts_with = "tokens_env"
-        )]
-        tokens_file: Option<PathBuf>,
-        /// Environment variable containing db_name=token mappings (newline or comma separated) for --db-dir mode.
-        #[arg(
-            long,
-            alias = "auth-tokens-env",
-            value_name = "ENV_VAR",
-            requires = "db_dir",
-            conflicts_with = "tokens_file"
-        )]
-        tokens_env: Option<String>,
-        /// Automatically close idle databases after this many seconds in --db-dir mode (0 disables auto-close).
-        #[arg(
-            long,
-            default_value_t = server::DEFAULT_IDLE_CLOSE_SECS,
-            value_name = "SECONDS"
-        )]
-        idle_close_secs: u64,
-        /// Per-database redb read cache size in MiB (defaults to 4 MiB in --db-dir mode).
-        #[arg(long, value_name = "MIB")]
-        redb_cache_mb: Option<usize>,
-        /// Worker thread count for the Tokio HTTP runtime.
-        #[arg(long, requires = "http_addr", value_name = "THREADS")]
-        worker_threads: Option<usize>,
-        #[arg(long)]
-        wal_path: Option<PathBuf>,
-        #[arg(long)]
-        snapshot_path: Option<PathBuf>,
-        #[arg(long, default_value_t = 0)]
-        snapshot_every: usize,
-        /// Reject every mutating request; requires --db or --db-dir.
-        #[arg(long)]
-        read_only: bool,
-        /// Opt in to cleanup; pruned keys can execute again. Requires trusted UTC.
-        #[arg(long)]
-        receipt_retention_seconds: Option<u64>,
-        /// Maintenance cadence (default 60 seconds); requires an explicit window.
-        #[arg(long, requires = "receipt_retention_seconds")]
-        receipt_retention_interval_seconds: Option<u64>,
-        /// Maximum receipts per pass (default 1000); requires an explicit window.
-        #[arg(long, requires = "receipt_retention_seconds")]
-        receipt_retention_max_receipts: Option<usize>,
-    },
+    Server(Box<ServerArgs>),
     /// Execute an atomic script in memory or in a local redb database.
     Run {
         /// Execute against a durable redb database instead of fresh memory.
@@ -421,6 +429,18 @@ enum Command {
         db: PathBuf,
         #[arg(long, value_enum, default_value = "plain")]
         format: CompactFormat,
+    },
+    /// Clone an offline redb database file using Copy-on-Write reflink when supported.
+    Clone {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        target: PathBuf,
+        /// Fail with E_COW_UNSUPPORTED instead of falling back to a regular file copy.
+        #[arg(long)]
+        require_reflink: bool,
+        #[arg(long, value_enum, default_value = "table")]
+        format: Format,
     },
     /// Explicitly upgrade all durable codecs in one transaction.
     Upgrade {
@@ -899,6 +919,11 @@ impl Args {
                 query_response: false,
                 integrity: false,
             },
+            Command::Clone { format, .. } => ErrorOutput {
+                json: matches!(format, Format::Json),
+                query_response: false,
+                integrity: false,
+            },
             Command::Docs {
                 command: Some(DocsCommand::List { format, .. }),
             } => ErrorOutput {
@@ -1264,27 +1289,29 @@ fn run(args: Args) -> Result<(), String> {
         },
         Command::Init { directory } => project::init(directory),
         Command::Project { .. } => unreachable!("project commands are handled before run"),
-        Command::Server {
-            addr,
-            no_tcp,
-            http_addr,
-            http_request_timeout_ms,
-            http_auth_token_env,
-            db,
-            db_dir,
-            tokens_file,
-            tokens_env,
-            idle_close_secs,
-            redb_cache_mb,
-            worker_threads,
-            wal_path,
-            snapshot_path,
-            snapshot_every,
-            read_only,
-            receipt_retention_seconds,
-            receipt_retention_interval_seconds,
-            receipt_retention_max_receipts,
-        } => {
+        Command::Server(server_args) => {
+            let ServerArgs {
+                addr,
+                no_tcp,
+                http_addr,
+                http_request_timeout_ms,
+                http_auth_token_env,
+                db,
+                db_dir,
+                tokens_file,
+                tokens_env,
+                admin_token_env,
+                idle_close_secs,
+                redb_cache_mb,
+                worker_threads,
+                wal_path,
+                snapshot_path,
+                snapshot_every,
+                read_only,
+                receipt_retention_seconds,
+                receipt_retention_interval_seconds,
+                receipt_retention_max_receipts,
+            } = *server_args;
             if !(1..=server::MAX_HTTP_REQUEST_TIMEOUT_MS).contains(&http_request_timeout_ms) {
                 return Err(format!(
                     "E_CONFIG: --http-request-timeout-ms must be between 1 and {}",
@@ -1297,6 +1324,7 @@ fn run(args: Args) -> Result<(), String> {
                 db_dir,
                 tokens_file,
                 tokens_env,
+                admin_token_env,
                 idle_close_secs,
                 redb_cache_mb,
                 wal_path,
@@ -1385,6 +1413,33 @@ fn run(args: Args) -> Result<(), String> {
         Command::Check { db, format } => cli::check_redb(db, matches!(format, Format::Json)),
         Command::Compact { db, format } => {
             cli::compact_redb(db, matches!(format, CompactFormat::Json))
+        }
+        Command::Clone {
+            source,
+            target,
+            require_reflink,
+            format,
+        } => {
+            let report = unionid::cow::clone_file(&source, &target, !require_reflink)
+                .map_err(|error| error.to_string())?;
+            if matches!(format, Format::Json) {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).map_err(|error| error.to_string())?
+                );
+            } else {
+                let mode = match report.mode {
+                    unionid::cow::CloneMode::Reflink => "reflink",
+                    unionid::cow::CloneMode::Copy => "copy",
+                };
+                println!(
+                    "cloned {} -> {} (mode: {mode}, bytes: {})",
+                    source.display(),
+                    target.display(),
+                    report.bytes
+                );
+            }
+            Ok(())
         }
         Command::Upgrade {
             db,

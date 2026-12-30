@@ -13,6 +13,7 @@ pub const AGENT_MANIFEST_VERSION: u32 = 1;
 /// Every error code the binary can emit, sorted. Guarded against drift by
 /// `error_codes_cover_every_literal_in_source`.
 pub const ERROR_CODES: &[&str] = &[
+    "E_ALREADY_EXISTS",
     "E_ARGUMENT",
     "E_ARITH",
     "E_BACKUP",
@@ -39,6 +40,7 @@ pub const ERROR_CODES: &[&str] = &[
     "E_CONTRACT_SCHEMA",
     "E_CONTRACT_SCOPE",
     "E_CONTRACT_VERSION",
+    "E_COW_UNSUPPORTED",
     "E_CURSOR_CODEC",
     "E_CURSOR_DATABASE",
     "E_CURSOR_INTEGRITY",
@@ -54,6 +56,7 @@ pub const ERROR_CODES: &[&str] = &[
     "E_EXPECTATION",
     "E_EXPECTATION_CONTEXT",
     "E_FIELD",
+    "E_FORBIDDEN",
     "E_FORMAT_VERSION",
     "E_GENERATION",
     "E_HTTP_STATUS",
@@ -84,6 +87,7 @@ pub const ERROR_CODES: &[&str] = &[
     "E_MAP_LIMIT",
     "E_MATCH",
     "E_MIGRATION",
+    "E_NOT_FOUND",
     "E_OBSERVER_CONFIG",
     "E_OPERATION_CAPACITY",
     "E_OPERATION_DROPPED",

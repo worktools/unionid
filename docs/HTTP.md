@@ -56,6 +56,15 @@ unionid server \
 - `--redb-cache-mb` 限制每个已打开 `redb` 实例的读缓存上限（多库模式默认 `4` MiB）；`--worker-threads` 可限制 Tokio HTTP worker 线程数。
 - 认证后的 `GET /health` 与 `GET /v1/health` 返回 `{"version":1,"ok":true,"db":"<name>","read_only":<bool>,"open_dbs":<n>,"idle_dbs":<n>}`，不会唤醒处于休眠状态的数据库。
 
+#### 低成本 CoW 分支与动态生命周期管理（`--admin-token-env`）
+
+在 `--db-dir` 模式下，可显式传入 `--admin-token-env <ENV_VAR>` 挂载独立的管理员路由（未配置该参数时路由完全不挂载），用于按需基于 Copy-on-Write reflink（macOS APFS `clonefile` / Linux XFS・Btrfs `FICLONE`，不支持 reflink 的文件系统自动回退普通复制）为预览版本或短期 snapshot 分支创建独立数据库并动态签发/吊销 Bearer token：
+
+- `GET /v1/admin/dbs`：列出当前注册的数据库及其打开状态、是否动态创建与磁盘字节数（不唤醒休眠库）。
+- `POST /v1/admin/dbs/fork`：请求体 `{"source":"app","target":"app_rev_42","token":"可选显式token","require_reflink":false}`。服务端会安全排空并关闭源库句柄、原子执行 CoW clone、动态注册新库与 Bearer token（未传 `token` 时自动生成 `uid_fork_...`），返回 `201 Created` 与 `clone_mode`（`reflink` 或 `copy`）。分支完成后源库与目标库均保持未打开状态（scale-to-0）。
+- `DELETE /v1/admin/dbs/{name}`：仅允许删除动态创建的分支库（静态配置的库返回 `403`），排空并关闭句柄、立即吊销关联 Bearer token 并删除对应 `.redb` 文件。
+- 离线单文件场景可直接使用 `unionid clone --source app.redb --target app-fork.redb [--require-reflink] [--format json]`。
+
 最小嵌入式示例见 `cargo run --features http --example http_service -- app.redb`。`examples/todolist.rs` 继续展示包含应用管理路由、migration、restart 与 backup/restore 的完整旅程。
 
 核心查询 endpoint 是：
