@@ -10,6 +10,7 @@ pub mod client;
 pub mod codec;
 pub mod codegen;
 mod control;
+pub mod cow;
 pub mod db;
 pub mod engine;
 pub mod error;

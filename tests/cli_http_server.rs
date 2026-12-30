@@ -851,3 +851,135 @@ async fn cli_multi_db_dir_mode_routes_tokens_evicts_idle_and_fails_closed() {
     check_database(&db_dir.join("pumila.redb"));
     check_database(&db_dir.join("timegrass.redb"));
 }
+
+#[tokio::test]
+async fn cli_multi_db_admin_cow_fork_and_offline_clone_command() {
+    let dir = TempDir::new();
+    let db_dir = dir.0.join("dbs");
+    let tok_app = "tok_app_prod_1234";
+    let tok_admin = "tok_admin_ops_9876";
+
+    let mut server = RunningServer::start(
+        &[
+            "--db-dir",
+            db_dir.to_str().unwrap(),
+            "--tokens-env",
+            "UNIONID_TEST_TOKENS",
+            "--admin-token-env",
+            "UNIONID_TEST_ADMIN_TOKEN",
+            "--no-tcp",
+            "--http-addr",
+            "127.0.0.1:0",
+            "--idle-close-secs",
+            "0",
+        ],
+        &[
+            ("UNIONID_TEST_TOKENS", &format!("app={tok_app}")),
+            ("UNIONID_TEST_ADMIN_TOKEN", tok_admin),
+        ],
+        false,
+    );
+
+    // Seed `app`.
+    let (status, seed_body) = post_query(
+        &server.http_addr,
+        Some(tok_app),
+        &ProtocolRequest::query(
+            "seed",
+            "type Task =\n  id int\n  title text\ntable tasks Task\n  key id\ninsert tasks { id: 1, title: \"main\" }",
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let seed_resp: ProtocolResponse = serde_json::from_str(&seed_body).unwrap();
+    assert!(seed_resp.ok, "{}", seed_resp.message);
+
+    // Fork `app` -> `app_pr_7` via admin API.
+    let fork_payload = serde_json::to_vec(&serde_json::json!({
+        "source": "app",
+        "target": "app_pr_7",
+    }))
+    .unwrap();
+    let (status, fork_body) = raw_http_request(
+        &server.http_addr,
+        "POST",
+        "/v1/admin/dbs/fork",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &format!("Bearer {tok_admin}")),
+        ],
+        &fork_payload,
+    )
+    .await;
+    assert_eq!(status, 201, "fork response: {fork_body}");
+    let fork_json: serde_json::Value = serde_json::from_str(&fork_body).unwrap();
+    let fork_token = fork_json["token"].as_str().unwrap().to_owned();
+    assert!(fork_token.starts_with("uid_fork_"));
+
+    // Mutate `app_pr_7` and verify `app` stays unchanged.
+    let (status, pr_body) = post_query(
+        &server.http_addr,
+        Some(&fork_token),
+        &ProtocolRequest::query(
+            "pr-write",
+            "insert tasks { id: 2, title: \"preview\" }\nfrom tasks | sort id",
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let pr_resp: ProtocolResponse = serde_json::from_str(&pr_body).unwrap();
+    assert!(pr_resp.ok, "{}", pr_resp.message);
+    assert_eq!(pr_resp.rows.len(), 2);
+
+    let (status, main_body) = post_query(
+        &server.http_addr,
+        Some(tok_app),
+        &ProtocolRequest::query("main-check", "from tasks | sort id"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let main_resp: ProtocolResponse = serde_json::from_str(&main_body).unwrap();
+    assert!(main_resp.ok);
+    assert_eq!(main_resp.rows.len(), 1);
+
+    // Delete `app_pr_7` via admin API.
+    let (status, del_body) = raw_http_request(
+        &server.http_addr,
+        "DELETE",
+        "/v1/admin/dbs/app_pr_7",
+        &[("Authorization", &format!("Bearer {tok_admin}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "delete response: {del_body}");
+    assert!(!db_dir.join("app_pr_7.redb").exists());
+
+    server.shutdown();
+    check_database(&db_dir.join("app.redb"));
+
+    // Exercise offline `unionid clone` CLI subcommand.
+    let offline_clone = dir.0.join("app-offline-clone.redb");
+    let output = Command::new(env!("CARGO_BIN_EXE_unionid"))
+        .args([
+            "clone",
+            "--source",
+            db_dir.join("app.redb").to_str().unwrap(),
+            "--target",
+            offline_clone.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "unionid clone failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["bytes"].as_u64().unwrap() > 0);
+    #[cfg(target_os = "macos")]
+    assert_eq!(report["mode"], "reflink");
+    check_database(&offline_clone);
+}

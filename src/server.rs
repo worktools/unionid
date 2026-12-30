@@ -60,6 +60,7 @@ pub struct ServerOptions {
     pub db_dir: Option<PathBuf>,
     pub tokens_file: Option<PathBuf>,
     pub tokens_env: Option<String>,
+    pub admin_token_env: Option<String>,
     pub idle_close_secs: u64,
     pub redb_cache_mb: Option<usize>,
     pub wal_path: Option<PathBuf>,
@@ -1569,6 +1570,7 @@ pub fn run_server_with_receipt_retention(
         db_dir: None,
         tokens_file: None,
         tokens_env: None,
+        admin_token_env: None,
         idle_close_secs: DEFAULT_IDLE_CLOSE_SECS,
         redb_cache_mb: None,
         wal_path,
@@ -1775,11 +1777,47 @@ fn serve_http_until(
 }
 
 #[cfg(feature = "http")]
+fn load_admin_bearer_auth(
+    admin_token_env: Option<&str>,
+) -> Result<Option<crate::asynchronous::http::BearerAuth>, String> {
+    let Some(env_name) = admin_token_env else {
+        return Ok(None);
+    };
+    if env_name.trim().is_empty() {
+        return Err(
+            "E_CONFIG: --admin-token-env must name a non-empty environment variable".into(),
+        );
+    }
+    let value = match std::env::var(env_name) {
+        Ok(value) if !value.trim().is_empty() => value,
+        Ok(_) => {
+            return Err(format!(
+                "E_CONFIG: multi-DB admin token environment variable '{env_name}' is empty"
+            ));
+        }
+        Err(std::env::VarError::NotPresent) => {
+            return Err(format!(
+                "E_CONFIG: multi-DB admin token environment variable '{env_name}' is not set"
+            ));
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!(
+                "E_CONFIG: multi-DB admin token environment variable '{env_name}' must be valid UTF-8"
+            ));
+        }
+    };
+    crate::asynchronous::http::BearerAuth::new(value.trim())
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "http")]
 fn serve_multi_db_http_until(
     std_listener: TcpListener,
     pool: crate::asynchronous::multi_db::MultiDbPool,
     config: crate::asynchronous::http::Config,
     token_router: crate::asynchronous::multi_db::TokenRouter,
+    admin_auth: Option<crate::asynchronous::http::BearerAuth>,
     worker_threads: Option<usize>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -1787,10 +1825,11 @@ fn serve_multi_db_http_until(
         .set_nonblocking(true)
         .map_err(|error| format!("set HTTP listener nonblocking: {error}"))?;
     let runtime = build_http_runtime(worker_threads)?;
-    let app = crate::asynchronous::multi_db::router(
+    let app = crate::asynchronous::multi_db::router_with_admin(
         pool.clone(),
         config,
         token_router,
+        admin_auth,
         Some(Arc::clone(&shutdown)),
     );
     let drain_timeout = config.request_timeout + Duration::from_secs(1);
@@ -1836,6 +1875,7 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
         db_dir,
         tokens_file,
         tokens_env,
+        admin_token_env,
         idle_close_secs,
         redb_cache_mb,
         wal_path,
@@ -1872,6 +1912,7 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
                 db_dir,
                 tokens_file,
                 tokens_env,
+                admin_token_env,
                 idle_close_secs,
                 read_only,
                 http,
@@ -1893,6 +1934,7 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
             }
             let validated = validate_http_options(&http, false)?;
             let token_router = load_token_router(tokens_file.as_deref(), tokens_env.as_deref())?;
+            let admin_auth = load_admin_bearer_auth(admin_token_env.as_deref())?;
             if read_only {
                 if !db_dir.is_dir() {
                     return Err(format!(
@@ -1920,7 +1962,7 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
                     idle_close: (idle_close_secs > 0).then(|| Duration::from_secs(idle_close_secs)),
                     redb_cache_bytes: cache_mb * 1024 * 1024,
                 },
-                token_router.db_names(),
+                &token_router.db_names(),
             )
             .map_err(|error| error.to_string())?;
             let listener = TcpListener::bind(validated.addrs.as_slice())
@@ -1941,6 +1983,7 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
                 pool.clone(),
                 validated.config,
                 token_router,
+                admin_auth,
                 validated.worker_threads,
                 shutdown,
             );
@@ -1955,8 +1998,10 @@ pub fn run_server_with_options(options: ServerOptions) -> Result<(), String> {
         }
     }
 
-    if tokens_file.is_some() || tokens_env.is_some() {
-        return Err("E_CONFIG: --tokens-file and --tokens-env require --db-dir".into());
+    if tokens_file.is_some() || tokens_env.is_some() || admin_token_env.is_some() {
+        return Err(
+            "E_CONFIG: --tokens-file, --tokens-env, and --admin-token-env require --db-dir".into(),
+        );
     }
     if let Some(schedule) = retention {
         schedule.validate().map_err(|error| error.to_string())?;

@@ -447,8 +447,14 @@ fn multi_db_token_router_validates_names_rejects_traversal_and_redacts_secrets()
     )
     .unwrap();
     assert_eq!(router.db_names(), &["pumila", "timegrass"]);
-    assert_eq!(router.resolve_token("tok_pumila_abc=="), Some("pumila"));
-    assert_eq!(router.resolve_token("tok_timegrass_xyz"), Some("timegrass"));
+    assert_eq!(
+        router.resolve_token("tok_pumila_abc==").as_deref(),
+        Some("pumila")
+    );
+    assert_eq!(
+        router.resolve_token("tok_timegrass_xyz").as_deref(),
+        Some("timegrass")
+    );
     assert_eq!(router.resolve_token("tok_unknown"), None);
 
     let debug = format!("{router:?}");
@@ -459,7 +465,18 @@ fn multi_db_token_router_validates_names_rejects_traversal_and_redacts_secrets()
     let env_router =
         TokenRouter::parse_env_value("alpha=tok_a1, beta=tok_b2\ngamma=tok_g3").unwrap();
     assert_eq!(env_router.db_names(), &["alpha", "beta", "gamma"]);
-    assert_eq!(env_router.resolve_token("tok_b2"), Some("beta"));
+    assert_eq!(env_router.resolve_token("tok_b2").as_deref(), Some("beta"));
+
+    // Dynamic token registration and revocation.
+    env_router.register_token("preview_1", "tok_p1").unwrap();
+    assert_eq!(
+        env_router.resolve_token("tok_p1").as_deref(),
+        Some("preview_1")
+    );
+    assert!(env_router.register_token("preview_2", "tok_p1").is_err());
+    assert_eq!(env_router.remove_db("preview_1"), 1);
+    assert_eq!(env_router.resolve_token("tok_p1"), None);
+    assert!(!env_router.db_names().iter().any(|name| name == "preview_1"));
 }
 
 #[tokio::test]
@@ -480,7 +497,7 @@ async fn multi_db_router_enforces_strict_isolation_lazy_open_idle_close_and_conc
             idle_close: Some(Duration::from_secs(1)),
             redb_cache_bytes: 4 * 1024 * 1024,
         },
-        token_router.db_names(),
+        &token_router.db_names(),
     )
     .unwrap();
 
@@ -716,6 +733,264 @@ async fn multi_db_router_enforces_strict_isolation_lazy_open_idle_close_and_conc
     shutdown.store(true, Ordering::Release);
     reaper.abort();
     let _ = reaper.await;
+    drop(app);
+    drop(pool);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn multi_db_admin_cow_fork_isolation_and_lifecycle() {
+    use axum::http::Request;
+    use unionid::asynchronous::http::BearerAuth;
+    use unionid::asynchronous::multi_db::{
+        self, AdminDeleteDbResponse, AdminForkDbRequest, AdminForkDbResponse, AdminListDbsResponse,
+        MultiDbConfig, MultiDbPool, TokenRouter,
+    };
+    use unionid::cow::CloneMode;
+
+    let dir = temp_test_dir("multi-db-cow-fork");
+    let tok_main = "tok_main_app_1111";
+    let tok_admin = "tok_admin_secret_9999";
+    let token_router = TokenRouter::from_pairs([("main_app", tok_main)]).unwrap();
+    let pool = MultiDbPool::new(
+        MultiDbConfig {
+            db_dir: dir.clone(),
+            read_only: false,
+            idle_close: None,
+            redb_cache_bytes: 4 * 1024 * 1024,
+        },
+        &token_router.db_names(),
+    )
+    .unwrap();
+    let admin_auth = BearerAuth::new(tok_admin).unwrap();
+    let app = multi_db::router_with_admin(
+        pool.clone(),
+        http::Config {
+            request_timeout: Duration::from_secs(5),
+        },
+        token_router,
+        Some(admin_auth),
+        None,
+    );
+
+    // 1. Admin routes reject unauthenticated requests and regular per-DB tokens.
+    let no_auth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(multi_db::ADMIN_DBS_PATH)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+
+    let db_tok_on_admin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(multi_db::ADMIN_DBS_PATH)
+                .header("authorization", format!("Bearer {tok_main}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(db_tok_on_admin.status(), StatusCode::UNAUTHORIZED);
+
+    // Admin token cannot query data routes.
+    let admin_tok_on_data = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        tok_admin,
+        &ProtocolRequest::query("admin-blocked", "from items"),
+    )
+    .await;
+    assert_eq!(admin_tok_on_data.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Seed main_app (this leaves main_app OPEN in the pool).
+    let ddl = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        tok_main,
+        &ProtocolRequest::query(
+            "seed-main",
+            "type Item =\n  id int\n  label text\ntable items Item\n  key id\ninsert items { id: 1, label: \"prod\" }",
+        ),
+    )
+    .await;
+    assert_eq!(ddl.status(), StatusCode::OK);
+    let ddl_body: ProtocolResponse =
+        serde_json::from_slice(&to_bytes(ddl.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(ddl_body.ok, "{}", ddl_body.message);
+    assert!(pool.is_open("main_app"));
+
+    // 3. Fork main_app -> rev_preview_1 while main_app is live-open.
+    let fork_resp = post_json_authed(
+        &app,
+        multi_db::ADMIN_FORK_PATH,
+        tok_admin,
+        &AdminForkDbRequest {
+            source: "main_app".into(),
+            target: "rev_preview_1".into(),
+            token: None,
+            require_reflink: false,
+        },
+    )
+    .await;
+    assert_eq!(fork_resp.status(), StatusCode::CREATED);
+    let fork_body: AdminForkDbResponse =
+        serde_json::from_slice(&to_bytes(fork_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(fork_body.ok);
+    assert_eq!(fork_body.source, "main_app");
+    assert_eq!(fork_body.target, "rev_preview_1");
+    assert!(fork_body.bytes > 0);
+    assert!(fork_body.token.starts_with("uid_fork_"));
+    #[cfg(target_os = "macos")]
+    assert_eq!(fork_body.clone_mode, CloneMode::Reflink);
+    #[cfg(not(target_os = "macos"))]
+    assert!(matches!(
+        fork_body.clone_mode,
+        CloneMode::Reflink | CloneMode::Copy
+    ));
+
+    // Scale-to-0 preserved: neither source nor target is left open after fork.
+    assert!(!pool.is_open("main_app"));
+    assert!(!pool.is_open("rev_preview_1"));
+
+    // 4. Query and mutate rev_preview_1 with its newly issued token.
+    let fork_insert = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        &fork_body.token,
+        &ProtocolRequest::query(
+            "fork-insert",
+            "insert items { id: 2, label: \"preview-only\" }\nfrom items | sort id",
+        ),
+    )
+    .await;
+    assert_eq!(fork_insert.status(), StatusCode::OK);
+    let fork_insert_body: ProtocolResponse = serde_json::from_slice(
+        &to_bytes(fork_insert.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(fork_insert_body.ok, "{}", fork_insert_body.message);
+    assert_eq!(fork_insert_body.rows.len(), 2);
+
+    // 5. Verify main_app still has only 1 row (complete CoW isolation).
+    let main_read = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        tok_main,
+        &ProtocolRequest::query("main-read", "from items | sort id"),
+    )
+    .await;
+    assert_eq!(main_read.status(), StatusCode::OK);
+    let main_read_body: ProtocolResponse =
+        serde_json::from_slice(&to_bytes(main_read.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(main_read_body.ok);
+    assert_eq!(main_read_body.rows.len(), 1);
+
+    // 6. List DBs via admin API.
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(multi_db::ADMIN_DBS_PATH)
+                .header("authorization", format!("Bearer {tok_admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_body: AdminListDbsResponse =
+        serde_json::from_slice(&to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(list_body.dbs.len(), 2);
+    assert!(
+        list_body
+            .dbs
+            .iter()
+            .any(|d| d.name == "main_app" && !d.dynamic)
+    );
+    assert!(
+        list_body
+            .dbs
+            .iter()
+            .any(|d| d.name == "rev_preview_1" && d.dynamic && d.exists)
+    );
+
+    // 7. Duplicate fork target returns 409 Conflict.
+    let dup_fork = post_json_authed(
+        &app,
+        multi_db::ADMIN_FORK_PATH,
+        tok_admin,
+        &AdminForkDbRequest {
+            source: "main_app".into(),
+            target: "rev_preview_1".into(),
+            token: None,
+            require_reflink: false,
+        },
+    )
+    .await;
+    assert_eq!(dup_fork.status(), StatusCode::CONFLICT);
+
+    // 8. Deleting a static DB is forbidden (403).
+    let del_static = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/admin/dbs/main_app")
+                .header("authorization", format!("Bearer {tok_admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_static.status(), StatusCode::FORBIDDEN);
+
+    // 9. Deleting the dynamic forked DB closes it, revokes its token, and unlinks the file.
+    let del_fork = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/admin/dbs/rev_preview_1")
+                .header("authorization", format!("Bearer {tok_admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_fork.status(), StatusCode::OK);
+    let del_body: AdminDeleteDbResponse =
+        serde_json::from_slice(&to_bytes(del_fork.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(del_body.ok);
+    assert!(del_body.removed_file);
+    assert_eq!(del_body.revoked_tokens, 1);
+    assert!(!dir.join("rev_preview_1.redb").exists());
+
+    // Old fork token is immediately rejected.
+    let revoked = post_json_authed(
+        &app,
+        http::QUERY_PATH,
+        &fork_body.token,
+        &ProtocolRequest::query("after-delete", "from items"),
+    )
+    .await;
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+
     drop(app);
     drop(pool);
     let _ = std::fs::remove_dir_all(&dir);
